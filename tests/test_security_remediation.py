@@ -25,10 +25,7 @@ from __future__ import annotations
 import http.server
 import json
 import os
-import queue
 import socket
-import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -36,25 +33,14 @@ import unittest
 from pathlib import Path
 
 from app.database import Database, TaskRecord
-from app.intent import Intent, TaskPlan
-from app.registry import ApprovedTool, ArgumentSpec, get_tool, register_tool
-from app.runner import CliResult, run_approved_tool
-from app.server import MAIChatServer, create_server
-from app.tasks import QueueFullError, Task, TaskManager
-from app.validation import (
-    ValidationError,
-    enforce_startup_safety,
-    is_ip_globally_routable,
-    validate_public_url,
-)
+from app.intent import Intent
+from app.registry import ApprovedTool, get_tool, register_tool
+from app.runner import run_approved_tool
+from app.tasks import QueueFullError, TaskManager
 from tools.site_crawler import (
-    EXIT_BLOCKED,
-    EXIT_FAILED,
-    EXIT_OK,
     PinnedHTTPConnection,
     PinnedHTTPSConnection,
     SecurityError,
-    crawl,
     load_robots,
     next_url,
     resolve_and_validate_destination,
@@ -455,8 +441,6 @@ class SecurityRemediationTests(unittest.TestCase):
         active_lock = threading.Lock()
 
         # Monkeypatch _execute to measure active worker concurrency
-        orig_execute = mgr._execute
-
         def tracked_execute(task):
             nonlocal active_workers, peak_active
             with active_lock:
@@ -564,8 +548,9 @@ class SecurityRemediationTests(unittest.TestCase):
     def test_16_large_simultaneous_output_bounded(self):
         """Generating large stdout and stderr concurrently does not deadlock and respects byte limits."""
         # We test _StreamCapture with simulated large chunks
-        from app.runner import _StreamCapture
         import io
+
+        from app.runner import _StreamCapture
 
         large_payload = b"A" * 100_000
         stream = io.BytesIO(large_payload)
@@ -587,7 +572,7 @@ class SecurityRemediationTests(unittest.TestCase):
 
         # Submit task
         intent = Intent(task_type="crawl_and_extract", url="https://example.com", max_pages=1)
-        t1 = mgr.submit("Task before shutdown", intent)
+        mgr.submit("Task before shutdown", intent)
 
         # Call shutdown
         mgr.shutdown(timeout=3.0)
@@ -697,18 +682,17 @@ class SecurityRemediationTests(unittest.TestCase):
         worker_busy = threading.Event()
         worker_can_finish = threading.Event()
 
-        orig_execute = mgr_1._execute
         def blocking_execute(task):
             worker_busy.set()
             worker_can_finish.wait(timeout=5.0)
 
         mgr_1._execute = blocking_execute
 
-        t_running = mgr_1.submit("Running task", intent)
+        mgr_1.submit("Running task", intent)
         self.assertTrue(worker_busy.wait(timeout=2.0))
 
         # Now worker is busy. Queue capacity is 1. Submit waiting task #1 (should succeed)
-        t_waiting = mgr_1.submit("Waiting task 1", intent)
+        mgr_1.submit("Waiting task 1", intent)
         self.assertEqual(mgr_1._queue.qsize(), 1)
 
         # Submit waiting task #2: MUST be rejected because capacity is 1

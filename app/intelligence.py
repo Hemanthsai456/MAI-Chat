@@ -100,7 +100,7 @@ def _generate_deterministic_intelligence(
     elif relevance_status == "partially_relevant":
         relevance_explanation = f"The website provides general context about {host}, but does not comprehensively address every specific aspect of the question."
     else:
-        relevance_explanation = f"The website content does not appear to contain information addressing your specific inquiry."
+        relevance_explanation = "The website content does not appear to contain information addressing your specific inquiry."
 
     if is_followup:
         overview = {

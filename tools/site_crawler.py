@@ -46,6 +46,7 @@ import urllib.parse
 import urllib.request
 from collections import deque
 from html.parser import HTMLParser
+from typing import Any
 from urllib.robotparser import RobotFileParser
 
 VERSION = "2.1.0"
@@ -161,7 +162,7 @@ def resolve_and_validate_destination(host: str, port: int) -> tuple[str, list[st
     if not infos:
         raise SecurityError(f"No address records found for '{clean_host}'")
 
-    all_ips = [info[4][0].split("%")[0] for info in infos]
+    all_ips = [str(info[4][0]).split("%")[0] for info in infos]
 
     if not private_targets_allowed():
         # Every single returned address MUST be globally routable

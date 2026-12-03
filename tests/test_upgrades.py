@@ -16,7 +16,6 @@ import csv
 import io
 import json
 import os
-import socket
 import sys
 import tempfile
 import threading
@@ -29,11 +28,11 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_DIR))
 
 from app.database import Database, TaskRecord
-from app.intent import Intent, TaskPlan, parse_intent
-from app.registry import ApprovedTool, ArgumentSpec, get_tool, list_tools, register_tool
-from app.runner import CliResult, run_approved_tool
+from app.intent import parse_intent
+from app.registry import ApprovedTool, get_tool, list_tools, register_tool
+from app.runner import run_approved_tool
 from app.server import create_server
-from app.tasks import QueueFullError, TaskManager, crawler_args
+from app.tasks import QueueFullError, TaskManager
 from app.validation import ValidationError, is_ip_globally_routable, validate_public_url
 
 

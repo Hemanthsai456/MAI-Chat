@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .registry import _REGISTRY, ApprovedTool, get_tool
+from .registry import _REGISTRY, ApprovedTool, get_tool  # noqa: F401
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 TOOLS_DIR = PROJECT_DIR / "tools"

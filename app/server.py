@@ -26,8 +26,10 @@ from urllib.parse import parse_qs, urlsplit
 
 from .database import Database
 from .intent import IntentError, parse_intent, route_thread_message
+from .logging_config import configure_logging, redact_secrets
+from .metrics import metrics
 from .registry import list_tools
-from .tasks import QueueFullError, ThreadBusyError, TaskManager
+from .tasks import QueueFullError, TaskManager, ThreadBusyError
 from .validation import enforce_startup_safety
 
 log = logging.getLogger("buildsprint.server")
@@ -42,6 +44,7 @@ STATIC_ROUTES = {
 MAX_BODY_BYTES = 8192
 MAX_PROMPT_CHARS = 1000
 MAX_THREADS = 200
+APP_VERSION = "2.0.0"
 TASK_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 THREAD_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 SECURITY_HEADERS = {
@@ -79,14 +82,40 @@ class ChatHandler(BaseHTTPRequestHandler):
         return self.server.manager  # type: ignore[attr-defined]
 
     def do_GET(self) -> None:
+        self._req_start = time.monotonic()
+        split = urlsplit(self.path)
+        path = split.path
+        query = parse_qs(split.query)
+
+        # Public health endpoint (exempt from API rate limit)
+        if path == "/health":
+            try:
+                db_ok = bool(self.manager.db.ping())
+            except Exception:
+                db_ok = False
+            with self.manager._lock:
+                queue_depth = self.manager._queue.qsize()
+                workers = self.manager.max_workers
+            status_code = 200 if db_ok else 503
+            self._send_json(status_code, {
+                "status": "ok" if db_ok else "degraded",
+                "version": APP_VERSION,
+                "workers": workers,
+                "queue_depth": queue_depth,
+                "db": "ok" if db_ok else "error",
+            })
+            return
+
+        # Public Prometheus metrics endpoint (exempt from API rate limit)
+        if path == "/metrics":
+            body = metrics.render_prometheus().encode("utf-8")
+            self._send_bytes(200, body, "text/plain; version=0.0.4; charset=utf-8")
+            return
+
         client_ip = self.client_address[0]
         if not _check_rate_limit(client_ip):
             self._send_json(429, {"error": "Rate limit exceeded. Please wait a moment."})
             return
-
-        split = urlsplit(self.path)
-        path = split.path
-        query = parse_qs(split.query)
 
         # Static assets
         if path in STATIC_ROUTES:
@@ -98,13 +127,13 @@ class ChatHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"error": "static file not found"})
             return
 
-        # Health endpoint
+        # Health endpoint (legacy /api/health)
         if path == "/api/health":
             tools = list_tools()
             self._send_json(200, {
                 "ok": True,
                 "engine": "MAI-Chat CLI Execution Engine",
-                "version": "2.0.0",
+                "version": APP_VERSION,
                 "tools": tools,
             })
             return
@@ -209,11 +238,13 @@ class ChatHandler(BaseHTTPRequestHandler):
                     self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(body_bytes)
+                self._log_request(200)
                 return
 
         self._send_json(404, {"error": "not found"})
 
     def do_POST(self) -> None:
+        self._req_start = time.monotonic()
         client_ip = self.client_address[0]
         if not _check_rate_limit(client_ip):
             self._send_json(429, {"error": "Rate limit exceeded. Please wait a moment."})
@@ -238,7 +269,7 @@ class ChatHandler(BaseHTTPRequestHandler):
             except IntentError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
-            except Exception as exc:
+            except Exception:
                 log.exception("Unexpected error parsing intent")
                 self._send_json(500, {"error": "An internal error occurred while parsing request."})
                 return
@@ -309,6 +340,7 @@ class ChatHandler(BaseHTTPRequestHandler):
             with self.manager._lock:
                 for t in self.manager._tasks.values():
                     if t.thread_id == thread_id and t.status in ("queued", "running"):
+                        metrics.inc("thread_busy_rejections_total")
                         self._send_json(409, {"error": "Wait for the current answer to finish."})
                         return
 
@@ -325,18 +357,19 @@ class ChatHandler(BaseHTTPRequestHandler):
             if decision.action == "needs_url":
                 msg_id = uuid.uuid4().hex
                 now = time.time()
-                self.manager.db.add_thread_message(msg_id, thread_id, "assistant", decision.message, task_id=None, now=now)
+                msg_text = decision.message or ""
+                self.manager.db.add_thread_message(msg_id, thread_id, "assistant", msg_text, task_id=None, now=now)
                 self._send_json(200, {
                     "thread_id": thread_id,
                     "route": "needs_url",
                     "decision": "needs_url",
-                    "message": decision.message,
-                    "reply": decision.message,
+                    "message": msg_text,
+                    "reply": msg_text,
                     "assistant_message": {
                         "id": msg_id,
                         "thread_id": thread_id,
                         "role": "assistant",
-                        "content": decision.message,
+                        "content": msg_text,
                         "task_id": None,
                         "created_at": now,
                     },
@@ -344,8 +377,9 @@ class ChatHandler(BaseHTTPRequestHandler):
                 return
 
             if decision.action == "followup":
+                question = decision.question or prompt.strip()
                 try:
-                    task = self.manager.submit_followup(thread_id, prompt.strip(), decision.question)
+                    task = self.manager.submit_followup(thread_id, prompt.strip(), question)
                 except ThreadBusyError:
                     self._send_json(409, {"error": "Wait for the current answer to finish."})
                     return
@@ -368,6 +402,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                 return
 
             if decision.action == "crawl":
+                assert decision.intent is not None
                 try:
                     task = self.manager.submit(prompt.strip(), decision.intent, thread_id=thread_id)
                 except ThreadBusyError:
@@ -398,16 +433,17 @@ class ChatHandler(BaseHTTPRequestHandler):
             if not TASK_ID_RE.match(task_id):
                 self._send_json(400, {"error": "invalid task id format"})
                 return
-            task = self.manager.cancel(task_id)
-            if task is None:
+            cancelled_task = self.manager.cancel(task_id)
+            if cancelled_task is None:
                 self._send_json(404, {"error": "task not found"})
             else:
-                self._send_json(200, self.manager.view(task))
+                self._send_json(200, self.manager.view(cancelled_task))
             return
 
         self._send_json(404, {"error": "not found"})
 
     def do_DELETE(self) -> None:
+        self._req_start = time.monotonic()
         client_ip = self.client_address[0]
         if not _check_rate_limit(client_ip):
             self._send_json(429, {"error": "Rate limit exceeded. Please wait a moment."})
@@ -472,6 +508,21 @@ class ChatHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self._send_bytes(status, body, "application/json; charset=utf-8")
 
+    def _log_request(self, status: int) -> None:
+        duration = round(time.monotonic() - getattr(self, "_req_start", time.monotonic()), 4)
+        safe_path = redact_secrets(urlsplit(self.path).path)
+        status_class = f"{status // 100}xx"
+        metrics.inc("http_requests_total", method=self.command, status_class=status_class)
+        log.info(
+            "http_request",
+            extra={
+                "method": self.command,
+                "path": safe_path,
+                "status": status,
+                "duration": duration,
+            },
+        )
+
     def _send_bytes(self, status: int, body: bytes, content_type: str) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -481,9 +532,10 @@ class ChatHandler(BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
+        self._log_request(status)
 
     def log_message(self, fmt: str, *args) -> None:
-        log.info("%s %s", self.address_string(), fmt % args)
+        return
 
 
 class MAIChatServer(ThreadingHTTPServer):
@@ -509,7 +561,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8000, db_path: str | None
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    configure_logging()
     host = os.environ.get("HOST", "0.0.0.0" if os.environ.get("PORT") else "127.0.0.1")
     port = int(os.environ.get("PORT", "8000"))
     httpd = create_server(host, port)

@@ -11,8 +11,6 @@ import logging
 import os
 import sqlite3
 import time
-import urllib.parse
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Generator
@@ -215,6 +213,12 @@ class Database:
             yield conn
         finally:
             conn.close()
+
+    def ping(self) -> bool:
+        """Return True if SQLite responds to a trivial SELECT 1 query."""
+        with self._connection() as conn:
+            row = conn.execute("SELECT 1").fetchone()
+            return row is not None and row[0] == 1
 
     def _init_db(self) -> None:
         """Execute versioned database migrations in order."""

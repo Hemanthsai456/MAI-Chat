@@ -9,7 +9,6 @@ Phase 1 covers:
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import sys
 import tempfile
@@ -25,22 +24,14 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_DIR))
 
 from app.database import (
-    MIGRATIONS,
     Database,
-    TaskRecord,
     _migration_v1,
     _migration_v2,
     _migration_v3,
 )
 from app.intent import (
-    TASK_CRAWL,
-    TASK_FOLLOWUP,
-    FollowupIntent,
     Intent,
     IntentError,
-    RouteDecision,
-    parse_followup,
-    parse_intent,
     route_thread_message,
 )
 from app.server import create_server

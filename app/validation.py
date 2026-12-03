@@ -161,6 +161,6 @@ def validate_public_url(raw: object) -> str:
         raise ValidationError(f"could not resolve '{host}'; no address records found")
 
     for info in infos:
-        raw_ip = info[4][0].split("%")[0]
+        raw_ip = str(info[4][0]).split("%")[0]
         _require_global(ipaddress.ip_address(raw_ip))
     return url

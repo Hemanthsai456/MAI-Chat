@@ -26,7 +26,8 @@ from typing import Any
 
 from .database import Database, TaskRecord
 from .intelligence import generate_intelligence
-from .intent import Intent, TaskPlan, TASK_FOLLOWUP
+from .intent import TASK_FOLLOWUP, Intent, TaskPlan
+from .metrics import metrics
 from .report import (
     CANCELLED,
     FAILED,
@@ -203,9 +204,11 @@ class TaskManager:
             if thread_id:
                 for t in self._tasks.values():
                     if t.thread_id == thread_id and t.status in ("queued", "running"):
+                        metrics.inc("thread_busy_rejections_total")
                         raise ThreadBusyError(f"Thread '{thread_id}' already has a task in progress.")
             waiting_count = self._reserved_count + self._queue.qsize()
             if waiting_count >= self.queue_capacity:
+                metrics.inc("queue_rejections_total")
                 raise QueueFullError("Task queue is at maximum capacity. Please retry shortly.")
             self._reserved_count += 1
 
@@ -238,7 +241,8 @@ class TaskManager:
                 self._queue.put_nowait(task)
             except queue.Full:
                 self._tasks.pop(task.id, None)
-                raise QueueFullError("Task queue is at maximum capacity. Please retry shortly.")
+                metrics.inc("queue_rejections_total")
+                raise QueueFullError("Task queue is at maximum capacity. Please retry shortly.") from None
 
         return task
 
@@ -280,9 +284,11 @@ class TaskManager:
                 raise QueueFullError("Task manager is shutting down; not accepting new tasks.")
             for t in self._tasks.values():
                 if t.thread_id == thread_id and t.status in ("queued", "running"):
+                    metrics.inc("thread_busy_rejections_total")
                     raise ThreadBusyError(f"Thread '{thread_id}' already has a task in progress.")
             waiting_count = self._reserved_count + self._queue.qsize()
             if waiting_count >= self.queue_capacity:
+                metrics.inc("queue_rejections_total")
                 raise QueueFullError("Task queue is at maximum capacity. Please retry shortly.")
             self._reserved_count += 1
 
@@ -313,7 +319,8 @@ class TaskManager:
                 self._queue.put_nowait(task)
             except queue.Full:
                 self._tasks.pop(task.id, None)
-                raise QueueFullError("Task queue is at maximum capacity. Please retry shortly.")
+                metrics.inc("queue_rejections_total")
+                raise QueueFullError("Task queue is at maximum capacity. Please retry shortly.") from None
 
         return task
 
@@ -661,6 +668,14 @@ class TaskManager:
             stages_dict=stages_list,
         )
 
+        if task.status in ("succeeded", "partial"):
+            outcome = "completed"
+        elif task.status == "cancelled":
+            outcome = "cancelled"
+        else:
+            outcome = "failed"
+        metrics.inc("tasks_total", outcome=outcome)
+
     def _worker_loop(self) -> None:
         while not self._shutdown:
             try:
@@ -850,6 +865,7 @@ class TaskManager:
             self._set_stage(task, "result_validated", "completed", "Answer grounded in crawl memory")
 
             # Append messages to thread
+            assert task.thread_id is not None
             answer_text = (intel.get("direct_answer") if intel else None) or banner_text
             self.db.add_thread_message(uuid.uuid4().hex, task.thread_id, "user", question, task_id=None)
             self.db.add_thread_message(uuid.uuid4().hex, task.thread_id, "assistant", answer_text, task_id=task.id)

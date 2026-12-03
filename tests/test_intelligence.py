@@ -31,18 +31,16 @@ sys.path.insert(0, str(PROJECT_DIR))
 from app.database import Database
 from app.intelligence import (
     CONF_NOT_FOUND,
-    CONF_PARTIAL,
     CONF_SUPPORTED,
-    _validate_llm_grounding,
     VALID_CONFIDENCE_LABELS,
     VALID_ENTITY_TYPES,
+    _validate_llm_grounding,
     generate_intelligence,
 )
 from app.intent import Intent, TaskPlan
 from app.report import build_result
 from app.runner import CliResult
 from app.tasks import Task, TaskManager
-
 
 SAMPLE_CRAWLER_DOC = {
     "status": "success",
