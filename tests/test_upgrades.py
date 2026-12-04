@@ -348,5 +348,18 @@ class StructuredExtractionTests(unittest.TestCase):
         self.assertIsNone(extracted["nonexistent_field"])
 
 
+class CrawlerArgsTests(unittest.TestCase):
+    def test_crawler_args_respects_plan_max_depth(self):
+        from app.tasks import crawler_args
+
+        intent_depth3 = parse_intent("Crawl https://example.com depth 3")
+        args_depth3 = crawler_args(intent_depth3)
+        self.assertIn("--max-depth=3", args_depth3)
+
+        intent_default = parse_intent("Crawl https://example.com")
+        args_default = crawler_args(intent_default)
+        self.assertIn("--max-depth=2", args_default)
+
+
 if __name__ == "__main__":
     unittest.main()

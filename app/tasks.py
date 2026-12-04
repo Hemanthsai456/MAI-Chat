@@ -115,10 +115,11 @@ class Task:
 
 def crawler_args(intent: Intent) -> list[str]:
     """Build approved arguments for site-crawler tool from validated intent."""
+    max_depth = intent.plan.max_depth if intent.plan else 2
     args = [
         f"--url={intent.url}",
         f"--max-pages={intent.max_pages}",
-        "--max-depth=2",
+        f"--max-depth={max_depth}",
         "--timeout=10",
         "--delay=0.3",
     ]
@@ -725,11 +726,12 @@ class TaskManager:
             self._set_stage(task, "process_started", "completed", "Subprocess launched with isolated environment")
             self._set_stage(task, "execution_running", "active", f"Crawling up to {task.intent.max_pages} pages")
 
+            max_depth = task.intent.plan.max_depth if task.intent.plan else 2
             self._update(
                 task,
                 note=(
                     f"Starting approved tool site-crawler (up to {task.intent.max_pages} pages, "
-                    f"2 link levels, {CRAWL_TIMEOUT_S}s limit)"
+                    f"{max_depth} link levels, {CRAWL_TIMEOUT_S}s limit)"
                 ),
             )
             cli = run_approved_tool("site-crawler", crawler_args(task.intent), CRAWL_TIMEOUT_S, task.cancel_event)

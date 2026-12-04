@@ -382,5 +382,76 @@ def subprocess_run_crawler(url: str):
     )
 
 
+class RateLimiterTests(unittest.TestCase):
+    def setUp(self):
+        from app import server
+        with server._RATE_LIMIT_LOCK:
+            server._RATE_LIMITS.clear()
+            server._STATUS_RATE_LIMITS.clear()
+            server._RATE_LIMIT_CALLS = 0
+
+    def test_status_poll_bucket_allows_70_requests_at_1rps(self):
+        from unittest import mock
+
+        from app import server
+
+        t = 1000.0
+        with mock.patch("app.server.time.time", side_effect=lambda: t):
+            for _ in range(70):
+                self.assertTrue(server._check_rate_limit("10.0.0.1", status_poll=True))
+                t += 1.0
+
+    def test_normal_bucket_rejects_61st_rapid_call(self):
+        from unittest import mock
+
+        from app import server
+
+        with mock.patch("app.server.time.time", return_value=2000.0):
+            for _ in range(60):
+                self.assertTrue(server._check_rate_limit("10.0.0.2", status_poll=False))
+            self.assertFalse(server._check_rate_limit("10.0.0.2", status_poll=False))
+
+    def test_stale_ips_removed_on_prune_and_periodic_sweep(self):
+        from unittest import mock
+
+        from app import server
+
+        now = 3000.0
+        with mock.patch("app.server.time.time", side_effect=lambda: now):
+            # Seed stale entries
+            for i in range(10):
+                self.assertTrue(server._check_rate_limit(f"192.0.2.{i}", status_poll=False))
+            self.assertEqual(len(server._RATE_LIMITS), 10)
+
+            # Advance past 60s window and trigger periodic sweep
+            now = 3100.0
+            with server._RATE_LIMIT_LOCK:
+                server._RATE_LIMIT_CALLS = server._RATE_LIMIT_SWEEP_EVERY - 1
+            self.assertTrue(server._check_rate_limit("198.51.100.1", status_poll=False))
+            self.assertEqual(list(server._RATE_LIMITS.keys()), ["198.51.100.1"])
+
+    def test_concurrent_rate_limit_calls_thread_safe(self):
+        import threading
+
+        from app import server
+
+        errors: list[Exception] = []
+
+        def worker(idx: int) -> None:
+            try:
+                for j in range(120):
+                    server._check_rate_limit(f"203.0.113.{idx % 5}", status_poll=(j % 2 == 0))
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(10)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=5.0)
+            self.assertFalse(th.is_alive())
+        self.assertEqual(errors, [])
+
+
 if __name__ == "__main__":
     unittest.main()

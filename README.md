@@ -1,10 +1,10 @@
 # MAI-Chat — CLI-Driven AI Execution Platform
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Security: Hardened](https://img.shields.io/badge/security-Anti--SSRF%20%7C%20IP--Pinned%20%7C%20RFC%209309-red.svg)](docs/SECURITY.md)
+[![License: Custom](https://img.shields.io/badge/license-Custom%20(All%20Rights%20Reserved)-lightgrey.svg)](LICENSE)
+[![Security: Defense-in-Depth](https://img.shields.io/badge/security-Anti--SSRF%20%7C%20IP--Pinned%20%7C%20RFC%209309-red.svg)](docs/SECURITY.md)
 
-**MAI-Chat** is a hardened, audited, and extensible CLI-driven AI execution platform developed for **BuildSprint Round 2**. 
+**MAI-Chat** is a security-focused and extensible CLI-driven AI execution platform developed for **BuildSprint Round 2**. 
 
 It converts free-form natural language instructions into strictly validated execution plans, invokes approved CLI tools in isolated subprocesses (`shell=False`), captures streaming outputs under strict memory bounds, validates structured data, and delivers verifiable results through an interactive chat interface.
 
@@ -14,7 +14,7 @@ It converts free-form natural language instructions into strictly validated exec
 
 In traditional AI chat implementations, conversational assistants generate simulated text answers without performing verifiable work. When asked to crawl a website or execute an operation, they hallucinate content or resort to dangerous shell commands that risk remote code execution (RCE).
 
-**MAI-Chat provides an audited, end-to-end engineering solution:**
+**MAI-Chat provides an internally reviewed, end-to-end engineering solution:**
 - Natural language instructions are translated into deterministic execution plans.
 - Only approved CLI tools registered in a central catalog can run.
 - Subprocesses execute with explicit argument lists, `shell=False`, and stripped environments.
@@ -78,7 +78,7 @@ In traditional AI chat implementations, conversational assistants generate simul
 └─────────────────┬──────────────────────────────────────────────────────┘
                   │ sys.executable -I tools/site_crawler.py [args]
 ┌─────────────────▼──────────────────────────────────────────────────────┐
-│          Hardened Crawler Subprocess (tools/site_crawler.py)           │
+│       Security-Focused Crawler Subprocess (tools/site_crawler.py)      │
 │    - Strict Same-Host Crawl Boundary & Robots.txt Enforcement          │
 │    - Anti-SSRF Redirect Interceptor with Pre-Connection IP Checking    │
 │    - Extraction: H1-H6, Canonical, Meta, Text, Links, Word Counts      │
@@ -207,7 +207,7 @@ MAI-Chat features a stateful, persistent **Threaded Chat System** that allows us
 
 ## 9. Security Controls & System Boundaries
 
-Detailed threat models and audit reports are documented in [docs/SECURITY.md](docs/SECURITY.md).
+Detailed threat models and defense-in-depth controls are documented in [docs/SECURITY.md](docs/SECURITY.md).
 
 ### Implemented Controls:
 - **Approved CLI Catalog & Schema Enforcement:** Only tools registered in `app/registry.py` can be executed. Flags, types, ranges, allowed values, and required parameters are strictly validated; positional arguments, duplicate flags, and unapproved parameters are rejected.
@@ -244,13 +244,12 @@ Detailed threat models and audit reports are documented in [docs/SECURITY.md](do
 ## 11. Installation & Running
 
 ### Requirements
-- **Python 3.10+** (standard library only; no pip dependencies required for base execution).
-- (Optional) `certifi` for systems with non-standard root certificate stores.
+- **Python 3.10+** (Python standard library at runtime, plus `certifi` in [requirements.txt](requirements.txt) for TLS root certificates).
 
 ### Quick Start
 ```bash
 # 1. Clone repository
-git clone https://github.com/example/MAI-Chat.git && cd MAI-Chat
+git clone https://github.com/Hemanthsai456/MAI-Chat.git && cd MAI-Chat
 
 # 2. Run the application
 python -m app.server
@@ -307,6 +306,6 @@ python -c "import os, subprocess, sys; proc = subprocess.run([sys.executable, '-
 
 ## 15. AI Tools & External Services Disclosure
 
-- **Development Assistant:** Antigravity / Gemini (Google DeepMind), utilized for codebase audit, refactoring, cross-platform stabilization, and test expansion.
+- **Development Assistant:** Antigravity / Gemini (Google DeepMind), utilized for codebase review, refactoring, cross-platform stabilization, and test expansion.
 - **Runtime Dependencies:** Zero external AI services required at runtime. Uses a deterministic rule-based intent parser and extractive summarization by default. An optional LLM planner is available when configured by the user via environment variables.
 - **Target Network:** Public websites explicitly requested by the user. No telemetry, third-party analytics, or external CDNs.

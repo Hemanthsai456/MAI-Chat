@@ -17,9 +17,9 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import uuid
-from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -57,20 +57,54 @@ SECURITY_HEADERS = {
 }
 
 # Simple sliding window rate limiter per client IP
-_RATE_LIMITS: dict[str, list[float]] = defaultdict(list)
+_RATE_LIMIT_LOCK = threading.Lock()
+_RATE_LIMITS: dict[str, list[float]] = {}
+_STATUS_RATE_LIMITS: dict[str, list[float]] = {}
+_RATE_LIMIT_CALLS = 0
+_RATE_LIMIT_SWEEP_EVERY = 500
 RATE_LIMIT_WINDOW_S = 60.0
 RATE_LIMIT_MAX_REQUESTS = 60
+STATUS_RATE_LIMIT_MAX_REQUESTS = 240
 
 
-def _check_rate_limit(client_ip: str) -> bool:
+def _prune_bucket(bucket: dict[str, list[float]], now: float) -> None:
+    for ip in list(bucket.keys()):
+        fresh = [t for t in bucket[ip] if now - t < RATE_LIMIT_WINDOW_S]
+        if fresh:
+            bucket[ip] = fresh
+        else:
+            del bucket[ip]
+
+
+def _check_rate_limit(client_ip: str, status_poll: bool = False) -> bool:
+    global _RATE_LIMIT_CALLS
     now = time.time()
-    history = _RATE_LIMITS[client_ip]
-    # Prune old timestamps
-    _RATE_LIMITS[client_ip] = [t for t in history if now - t < RATE_LIMIT_WINDOW_S]
-    if len(_RATE_LIMITS[client_ip]) >= RATE_LIMIT_MAX_REQUESTS:
-        return False
-    _RATE_LIMITS[client_ip].append(now)
-    return True
+    bucket = _STATUS_RATE_LIMITS if status_poll else _RATE_LIMITS
+    limit = STATUS_RATE_LIMIT_MAX_REQUESTS if status_poll else RATE_LIMIT_MAX_REQUESTS
+
+    with _RATE_LIMIT_LOCK:
+        _RATE_LIMIT_CALLS += 1
+        if _RATE_LIMIT_CALLS >= _RATE_LIMIT_SWEEP_EVERY:
+            _RATE_LIMIT_CALLS = 0
+            _prune_bucket(_RATE_LIMITS, now)
+            _prune_bucket(_STATUS_RATE_LIMITS, now)
+
+        history = bucket.get(client_ip)
+        if history is not None:
+            fresh = [t for t in history if now - t < RATE_LIMIT_WINDOW_S]
+            if fresh:
+                bucket[client_ip] = fresh
+            else:
+                del bucket[client_ip]
+                fresh = []
+        else:
+            fresh = []
+
+        if len(fresh) >= limit:
+            return False
+        fresh.append(now)
+        bucket[client_ip] = fresh
+        return True
 
 
 class ChatHandler(BaseHTTPRequestHandler):
@@ -112,8 +146,10 @@ class ChatHandler(BaseHTTPRequestHandler):
             self._send_bytes(200, body, "text/plain; version=0.0.4; charset=utf-8")
             return
 
+        parts = [p for p in path.split("/") if p]
+        is_status_poll = len(parts) == 3 and parts[0] == "api" and parts[1] in ("tasks", "threads")
         client_ip = self.client_address[0]
-        if not _check_rate_limit(client_ip):
+        if not _check_rate_limit(client_ip, status_poll=is_status_poll):
             self._send_json(429, {"error": "Rate limit exceeded. Please wait a moment."})
             return
 
@@ -166,7 +202,6 @@ class ChatHandler(BaseHTTPRequestHandler):
             return
 
         # Individual thread endpoints: GET /api/threads/<id>
-        parts = [p for p in path.split("/") if p]
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "threads":
             thread_id = parts[2]
             if not THREAD_ID_RE.match(thread_id):

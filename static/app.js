@@ -20,7 +20,7 @@
   const newThreadBtn = document.getElementById("newThreadBtn");
   const threadsList = document.getElementById("threadsList");
 
-  const POLL_MS = 600;
+  const POLL_MS = 1000;
   const MAX_POLL_FAILURES = 12;
   const DONE_STATES = new Set(["succeeded", "partial", "failed", "timed_out", "cancelled"]);
   const STAGE_ICONS = {

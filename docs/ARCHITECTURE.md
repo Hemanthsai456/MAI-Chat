@@ -13,7 +13,7 @@ Modern AI chat interfaces often suffer from:
 2. **Security Vulnerabilities:** Naive execution layers pass user-prompted text directly into shell commands (`os.system` or `subprocess.Popen(..., shell=True)`), leading directly to remote code execution (RCE).
 3. **State Volatility:** Unbounded execution threads, memory blowouts from unbounded stdout buffers, and loss of state on server crashes.
 
-MAI-Chat solves these issues through a strictly bounded, isolated, and audited execution pipeline:
+MAI-Chat solves these issues through a strictly bounded, isolated, and internally reviewed execution pipeline:
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
@@ -51,7 +51,7 @@ MAI-Chat solves these issues through a strictly bounded, isolated, and audited e
 └─────────────────┬──────────────────────────────────────────────────────┘
                   │ sys.executable -I tools/site_crawler.py [args]
 ┌─────────────────▼──────────────────────────────────────────────────────┐
-│          Hardened Crawler Subprocess (tools/site_crawler.py)           │
+│       Security-Focused Crawler Subprocess (tools/site_crawler.py)      │
 │    - IP-Pinned Connection Layer (DNS Rebinding TOCTOU Elimination)     │
 │    - Anti-SSRF Redirect Interceptor (Same-Host Boundary & Ports 80/443)│
 │    - RFC 9309-Compliant Robots.txt Handling (5xx/Network Fail Disallow)│
@@ -107,8 +107,8 @@ MAI-Chat solves these issues through a strictly bounded, isolated, and audited e
 - **Versioned Migrations:** Real migration framework using a `schema_versions` table and versioned migration functions (`v1`: base schema; `v2`: `stages_json` column).
 - **Honest Restart Recovery:** On startup, `recover_interrupted_tasks()` scans for tasks left in `queued` or `running` state and updates them to `failed` with an explicit reason ("Server restarted while task was in progress; marked as interrupted.").
 
-### 2.5 Hardened Crawler CLI (`tools/site_crawler.py`)
-- **Zero Third-Party Dependencies:** Relies purely on the Python standard library.
+### 2.5 Security-Focused Crawler CLI (`tools/site_crawler.py`)
+- **Minimal Runtime Dependencies:** Relies on the Python standard library at runtime, with `certifi` (in `requirements.txt`) for TLS root certificates.
 - **IP-Pinned Connection Layer:** Single DNS resolution per attempt; connects directly to validated IP addresses; verifies connected peer with `sock.getpeername()`; preserves TLS SNI, Host headers, and certificate verification; rejects mixed public/private DNS answers; explicitly disables ambient proxy bypass.
 - **Anti-SSRF Redirect Interceptor:** Custom `AntiSsrflRedirectHandler` validates every HTTP 301/302/307/308 redirect target IP, port (80/443 only), and host before the connection is established.
 - **RFC 9309-Compliant Robots.txt Handling:** 2xx parses rules; 404/410 allows crawling; 401/403 disallows crawling; 5xx, network failures, and blocked redirects strictly disallow crawling (never fails open).
@@ -118,7 +118,8 @@ MAI-Chat solves these issues through a strictly bounded, isolated, and audited e
 ### 2.6 Evidence-Grounded Website Intelligence (`app/intelligence.py`)
 - **Post-Execution Separation:** Runs after crawler output is parsed; partial page results may also be analyzed. The crawler has zero dependency on AI reasoning.
 - **Untrusted Input Handling:** Crawled page contents are wrapped in `<crawled_evidence>` delimiters and identified as untrusted. The intelligence module has no shell/CLI execution capability. Prompt delimiters are a mitigation, not a guarantee of model-level prompt-injection resistance.
-- **Evidence Validation:** LLM output must pass schema checks, use URLs belonging to crawled pages, provide supporting quotes found in the cited page text, and use entity names present in page text or extracted structured data. Lexical checks reduce obvious fabrication but do not prove semantic entailment.\n- **Dual-Mode Synthesis:**
+- **Evidence Validation:** LLM output must pass schema checks, use URLs belonging to crawled pages, provide supporting quotes found in the cited page text, and use entity names present in page text or extracted structured data. Lexical checks reduce obvious fabrication but do not prove semantic entailment.
+- **Dual-Mode Synthesis:**
   - *Offline Deterministic Engine:* Operates without an external API key. Uses rule-based sentence alignment, keyword matching, entity type heuristics, and heading taxonomies.
   - *Optional LLM Synthesis:* When `LLM_API_KEY` is present, formats a bounded prompt to generate natural-language answers and entity classifications.
 - **Fail-Safe Circuit Breaker:** Bounded by a 10.0-second network timeout and 32KB payload cap. If the LLM call times out, encounters a network error, or produces an invalid JSON schema, execution immediately falls back to the deterministic analysis without failing the crawl or discarding data.
