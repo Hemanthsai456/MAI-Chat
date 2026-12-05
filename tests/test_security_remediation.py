@@ -398,6 +398,7 @@ class SecurityRemediationTests(unittest.TestCase):
         num_threads = 20
         barrier = threading.Barrier(num_threads)
         results: list[tuple[bool, str]] = []
+        unexpected_errors: list[Exception] = []
         lock = threading.Lock()
 
         def submit_worker(idx: int):
@@ -410,6 +411,9 @@ class SecurityRemediationTests(unittest.TestCase):
             except QueueFullError as exc:
                 with lock:
                     results.append((False, str(exc)))
+            except Exception as exc:
+                with lock:
+                    unexpected_errors.append(exc)
 
         threads = [threading.Thread(target=submit_worker, args=(i,)) for i in range(num_threads)]
         for t in threads:
@@ -417,6 +421,7 @@ class SecurityRemediationTests(unittest.TestCase):
         for t in threads:
             t.join()
 
+        self.assertEqual(unexpected_errors, [])
         successes = [r for r in results if r[0]]
         failures = [r for r in results if not r[0]]
 

@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -173,6 +174,7 @@ class Database:
             self.db_path = Path(db_path)
 
         self._mem_conn: sqlite3.Connection | None = None
+        self._mem_lock = threading.RLock()
         if str(self.db_path) == ":memory:":
             self._mem_conn = sqlite3.connect(":memory:", check_same_thread=False, isolation_level=None)
             self._mem_conn.row_factory = sqlite3.Row
@@ -195,8 +197,9 @@ class Database:
     def _connection(self) -> Generator[sqlite3.Connection, None, None]:
         """Context manager that ensures connections and file handles are safely managed."""
         if self._mem_conn is not None:
-            self._mem_conn.execute("PRAGMA foreign_keys = ON")
-            yield self._mem_conn
+            with self._mem_lock:
+                self._mem_conn.execute("PRAGMA foreign_keys = ON")
+                yield self._mem_conn
             return
 
         conn = sqlite3.connect(

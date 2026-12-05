@@ -155,19 +155,31 @@ class QueueAndWorkerPoolTests(unittest.TestCase):
         self.db = Database(":memory:")
 
     def test_queue_capacity_saturation_raises_error(self):
-        # Create manager with max queue capacity of 2
+        # Create manager with max queue capacity of 2 and block its 1 worker
+        import threading
+
         manager = TaskManager(db=self.db, max_workers=1, queue_capacity=2)
         intent = parse_intent("Crawl https://example.com")
+        worker_busy = threading.Event()
+        release = threading.Event()
 
-        # Fill queue to maximum capacity with valid task objects
-        from app.tasks import Task
-        while manager._queue.qsize() < manager.queue_capacity:
-            dummy_task = Task(id=f"dummy-{manager._queue.qsize()}", prompt="dummy", intent=intent)
-            manager._queue.put(dummy_task)
+        def blocking_execute(task):
+            worker_busy.set()
+            release.wait(timeout=5.0)
 
-        # Submitting when queue is full raises QueueFullError
-        with self.assertRaises(QueueFullError):
-            manager.submit("Prompt overflow", intent)
+        manager._execute = blocking_execute
+        try:
+            manager.submit("Running task", intent)
+            self.assertTrue(worker_busy.wait(timeout=2.0))
+            manager.submit("Waiting task 1", intent)
+            manager.submit("Waiting task 2", intent)
+
+            # Submitting when queue is full raises QueueFullError
+            with self.assertRaises(QueueFullError):
+                manager.submit("Prompt overflow", intent)
+        finally:
+            release.set()
+            manager.shutdown(timeout=2.0)
 
 
 class SecurityAndAntiSSRFTests(unittest.TestCase):
