@@ -49,6 +49,12 @@ Lists all approved CLI tools and their parameter constraints.
 }
 ```
 
+### `GET /docs`
+Serves the interactive Swagger UI OpenAPI documentation.
+
+### `GET /openapi.json`
+Returns the auto-generated OpenAPI 3.x schema for the REST API.
+
 ---
 
 ## 2. Task Management Endpoints

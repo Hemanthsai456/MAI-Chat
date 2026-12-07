@@ -108,7 +108,7 @@ In traditional AI chat implementations, conversational assistants generate simul
 
 ## 4. Technology Stack
 
-- **Runtime & Language:** Python 3.10+ (Standard Library: `urllib`, `sqlite3`, `subprocess`, `http.server`, `html.parser`, `threading`, `queue`).
+- **Runtime & Language:** Python 3.11+ with FastAPI and Uvicorn (HTTP layer), plus Python Standard Library (`urllib`, `sqlite3`, `subprocess`, `html.parser`, `threading`, `queue`).
 - **Database:** SQLite 3 with Write-Ahead Logging (`WAL`).
 - **Frontend:** Vanilla JavaScript (ES6+), CSS3 Variables design system, HTML5 (zero frameworks, zero build steps, strict CSP).
 - **Tooling & Tests:** Python `unittest` framework with deterministic local fixture servers.
@@ -244,7 +244,7 @@ Detailed threat models and defense-in-depth controls are documented in [docs/SEC
 ## 11. Installation & Running
 
 ### Requirements
-- **Python 3.10+** (Python standard library at runtime, plus `certifi` in [requirements.txt](requirements.txt) for TLS root certificates).
+- **Python 3.11+** with `fastapi`, `uvicorn`, and `certifi` (pinned in [requirements.txt](requirements.txt)).
 
 ### Quick Start
 ```bash

@@ -108,7 +108,7 @@ MAI-Chat solves these issues through a strictly bounded, isolated, and internall
 - **Honest Restart Recovery:** On startup, `recover_interrupted_tasks()` scans for tasks left in `queued` or `running` state and updates them to `failed` with an explicit reason ("Server restarted while task was in progress; marked as interrupted.").
 
 ### 2.5 Security-Focused Crawler CLI (`tools/site_crawler.py`)
-- **Minimal Runtime Dependencies:** Relies on the Python standard library at runtime, with `certifi` (in `requirements.txt`) for TLS root certificates.
+- **Minimal Runtime Dependencies:** Uses `fastapi` and `uvicorn` for the HTTP layer and `certifi` for TLS root certificates (pinned in `requirements.txt`), with Python standard library modules for execution, persistence, and crawling.
 - **IP-Pinned Connection Layer:** Single DNS resolution per attempt; connects directly to validated IP addresses; verifies connected peer with `sock.getpeername()`; preserves TLS SNI, Host headers, and certificate verification; rejects mixed public/private DNS answers; explicitly disables ambient proxy bypass.
 - **Anti-SSRF Redirect Interceptor:** Custom `AntiSsrflRedirectHandler` validates every HTTP 301/302/307/308 redirect target IP, port (80/443 only), and host before the connection is established.
 - **RFC 9309-Compliant Robots.txt Handling:** 2xx parses rules; 404/410 allows crawling; 401/403 disallows crawling; 5xx, network failures, and blocked redirects strictly disallow crawling (never fails open).

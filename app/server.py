@@ -2,6 +2,8 @@
 
 Endpoints:
     GET  /                              Chat web application
+    GET  /health                        Public health check (exempt from rate limit)
+    GET  /metrics                       Prometheus metrics (exempt from rate limit)
     GET  /api/health                    Health check and engine status
     GET  /api/tools                     List of approved CLI tools and specifications
     GET  /api/tasks                     List persistent task history
@@ -10,6 +12,13 @@ Endpoints:
     GET  /api/tasks/<id>/details        In-depth execution metadata, stderr tail, and plan
     POST /api/tasks/<id>/cancel         Cancel an active task
     GET  /api/tasks/<id>/export         Export result as JSON, CSV, or Markdown
+    GET  /api/threads                   List conversation threads
+    POST /api/threads                   Create a conversation thread
+    GET  /api/threads/<id>              Get thread details and messages
+    POST /api/threads/<id>/messages     Send a message to a thread
+    DELETE /api/threads/<id>            Delete a thread
+    GET  /docs                          Interactive OpenAPI (Swagger UI) documentation
+    GET  /openapi.json                  OpenAPI 3.x schema
 """
 from __future__ import annotations
 
@@ -17,12 +26,21 @@ import json
 import logging
 import os
 import re
+import socket
 import threading
 import time
 import uuid
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from typing import Annotated, Any
+
+import uvicorn
+from fastapi import Depends, FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .database import Database
 from .intent import IntentError, parse_intent, route_thread_message
@@ -55,6 +73,12 @@ SECURITY_HEADERS = {
         "img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'"
     ),
 }
+_DOCS_CSP = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+    "img-src 'self' data: https://fastapi.tiangolo.com; "
+    "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+)
 
 # Simple sliding window rate limiter per client IP
 _RATE_LIMIT_LOCK = threading.Lock()
@@ -107,294 +131,486 @@ def _check_rate_limit(client_ip: str, status_poll: bool = False) -> bool:
         return True
 
 
-class ChatHandler(BaseHTTPRequestHandler):
-    server_version = "MAIChatServer/2.0"
-    sys_version = ""
+# OpenAPI-only schema models (never used to parse/validate incoming request bodies)
+class _PromptSchema(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=MAX_PROMPT_CHARS)
 
-    @property
-    def manager(self) -> TaskManager:
-        return self.server.manager  # type: ignore[attr-defined]
 
-    def do_GET(self) -> None:
-        self._req_start = time.monotonic()
-        split = urlsplit(self.path)
-        path = split.path
-        query = parse_qs(split.query)
+class _ThreadCreateSchema(BaseModel):
+    title: str = Field(default="", max_length=80)
 
-        # Public health endpoint (exempt from API rate limit)
-        if path == "/health":
-            try:
-                db_ok = bool(self.manager.db.ping())
-            except Exception:
-                db_ok = False
-            with self.manager._lock:
-                queue_depth = self.manager._queue.qsize()
-                workers = self.manager.max_workers
-            status_code = 200 if db_ok else 503
-            self._send_json(status_code, {
+
+class UTF8JSONResponse(JSONResponse):
+    """JSON response with explicit UTF-8 charset in Content-Type."""
+
+    media_type = "application/json; charset=utf-8"
+
+    def render(self, content: Any) -> bytes:
+        return json.dumps(content, ensure_ascii=False).encode("utf-8")
+
+
+class _BodyValidationError(Exception):
+    def __init__(self, status_code: int, message: str) -> None:
+        self.status_code = status_code
+        self.message = message
+        super().__init__(message)
+
+
+async def _read_json_body(request: Request, optional: bool = False) -> dict[str, Any]:
+    raw_len = request.headers.get("Content-Length")
+    if raw_len is not None:
+        try:
+            declared_len = int(raw_len)
+        except ValueError:
+            declared_len = -1
+        if declared_len > MAX_BODY_BYTES:
+            raise _BodyValidationError(413, f"request body must be at most {MAX_BODY_BYTES} bytes")
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > MAX_BODY_BYTES:
+            raise _BodyValidationError(413, f"request body must be at most {MAX_BODY_BYTES} bytes")
+        chunks.append(chunk)
+
+    if total <= 0:
+        if optional:
+            return {}
+        raise _BodyValidationError(400, "a JSON request body is required")
+
+    raw_body = b"".join(chunks)
+    try:
+        body = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise _BodyValidationError(400, "the request body is not valid JSON") from exc
+    if not isinstance(body, dict):
+        raise _BodyValidationError(400, "the request body must be a JSON object")
+    return body
+
+
+async def read_json_required(request: Request) -> dict[str, Any]:
+    return await _read_json_body(request, optional=False)
+
+
+async def read_json_optional(request: Request) -> dict[str, Any]:
+    return await _read_json_body(request, optional=True)
+
+
+def _parse_pagination(request: Request) -> tuple[int, int]:
+    try:
+        limit = int(request.query_params.get("limit", "50"))
+        offset = int(request.query_params.get("offset", "0"))
+    except ValueError:
+        limit, offset = 50, 0
+    return limit, offset
+
+
+def _apply_security_headers(response: Response, path: str) -> None:
+    response.headers["Cache-Control"] = "no-store"
+    for name, value in SECURITY_HEADERS.items():
+        if name == "Content-Security-Policy" and path in ("/docs", "/docs/oauth2-redirect"):
+            response.headers[name] = _DOCS_CSP
+        else:
+            response.headers[name] = value
+
+
+def create_app(manager: TaskManager) -> FastAPI:
+    """Create a FastAPI application wired to the given TaskManager instance."""
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+        yield
+        try:
+            manager.shutdown()
+        except Exception:
+            log.exception("Error shutting down TaskManager during app lifespan exit")
+
+    app = FastAPI(
+        title="MAI-Chat API",
+        version=APP_VERSION,
+        default_response_class=UTF8JSONResponse,
+        redirect_slashes=False,
+        redoc_url=None,
+        swagger_ui_oauth2_redirect_url=None,
+        lifespan=lifespan,
+    )
+    app.state.manager = manager
+
+    @app.exception_handler(_BodyValidationError)
+    async def _handle_body_error(_request: Request, exc: _BodyValidationError) -> UTF8JSONResponse:
+        return UTF8JSONResponse({"error": exc.message}, status_code=exc.status_code)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _handle_http_exception(_request: Request, exc: StarletteHTTPException) -> UTF8JSONResponse:
+        if exc.status_code == 404:
+            return UTF8JSONResponse({"error": "not found"}, status_code=404)
+        if exc.status_code == 405:
+            return UTF8JSONResponse({"error": "method not allowed"}, status_code=405)
+        detail = exc.detail if isinstance(exc.detail, str) else "request error"
+        return UTF8JSONResponse({"error": detail}, status_code=exc.status_code)
+
+    @app.exception_handler(RequestValidationError)
+    async def _handle_validation_error(_request: Request, _exc: RequestValidationError) -> UTF8JSONResponse:
+        return UTF8JSONResponse({"error": "invalid request"}, status_code=400)
+
+    @app.exception_handler(Exception)
+    async def _handle_unhandled_error(_request: Request, _exc: Exception) -> UTF8JSONResponse:
+        log.exception("Unhandled server exception")
+        return UTF8JSONResponse({"error": "Internal server error"}, status_code=500)
+
+    @app.middleware("http")
+    async def _security_ratelimit_and_logging(request: Request, call_next: Any) -> Response:
+        start = time.monotonic()
+        path = request.url.path
+
+        if path not in ("/health", "/metrics"):
+            parts = [p for p in path.split("/") if p]
+            is_status_poll = (
+                request.method == "GET"
+                and len(parts) == 3
+                and parts[0] == "api"
+                and parts[1] in ("tasks", "threads")
+            )
+            client_ip = request.client.host if request.client else "127.0.0.1"
+            if not _check_rate_limit(client_ip, status_poll=is_status_poll):
+                resp: Response = UTF8JSONResponse(
+                    {"error": "Rate limit exceeded. Please wait a moment."},
+                    status_code=429,
+                )
+                _apply_security_headers(resp, path)
+                duration = round(time.monotonic() - start, 4)
+                metrics.inc("http_requests_total", method=request.method, status_class="4xx")
+                log.info(
+                    "http_request",
+                    extra={
+                        "method": request.method,
+                        "path": redact_secrets(path),
+                        "status": 429,
+                        "duration": duration,
+                    },
+                )
+                return resp
+
+        try:
+            response: Response = await call_next(request)
+        except Exception:
+            log.exception("Unhandled error in request pipeline")
+            response = UTF8JSONResponse({"error": "Internal server error"}, status_code=500)
+
+        _apply_security_headers(response, path)
+        duration = round(time.monotonic() - start, 4)
+        status_class = f"{response.status_code // 100}xx"
+        metrics.inc("http_requests_total", method=request.method, status_class=status_class)
+        log.info(
+            "http_request",
+            extra={
+                "method": request.method,
+                "path": redact_secrets(path),
+                "status": response.status_code,
+                "duration": duration,
+            },
+        )
+        return response
+
+    @app.get("/health")
+    def health() -> UTF8JSONResponse:
+        try:
+            db_ok = bool(manager.db.ping())
+        except Exception:
+            db_ok = False
+        with manager._lock:
+            queue_depth = manager._queue.qsize()
+            workers = manager.max_workers
+        status_code = 200 if db_ok else 503
+        return UTF8JSONResponse(
+            {
                 "status": "ok" if db_ok else "degraded",
                 "version": APP_VERSION,
                 "workers": workers,
                 "queue_depth": queue_depth,
                 "db": "ok" if db_ok else "error",
-            })
-            return
+            },
+            status_code=status_code,
+        )
 
-        # Public Prometheus metrics endpoint (exempt from API rate limit)
-        if path == "/metrics":
-            body = metrics.render_prometheus().encode("utf-8")
-            self._send_bytes(200, body, "text/plain; version=0.0.4; charset=utf-8")
-            return
+    @app.get("/metrics")
+    def prometheus_metrics() -> Response:
+        body = metrics.render_prometheus().encode("utf-8")
+        return Response(
+            content=body,
+            status_code=200,
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
 
-        parts = [p for p in path.split("/") if p]
-        is_status_poll = len(parts) == 3 and parts[0] == "api" and parts[1] in ("tasks", "threads")
-        client_ip = self.client_address[0]
-        if not _check_rate_limit(client_ip, status_poll=is_status_poll):
-            self._send_json(429, {"error": "Rate limit exceeded. Please wait a moment."})
-            return
-
-        # Static assets
-        if path in STATIC_ROUTES:
-            filename, content_type = STATIC_ROUTES[path]
+    def _make_static_handler(filename: str, content_type: str) -> Any:
+        def _serve_static() -> Response:
             file_path = STATIC_DIR / filename
             if file_path.exists():
-                self._send_bytes(200, file_path.read_bytes(), content_type)
-            else:
-                self._send_json(404, {"error": "static file not found"})
-            return
+                return Response(
+                    content=file_path.read_bytes(),
+                    status_code=200,
+                    media_type=content_type,
+                )
+            return UTF8JSONResponse({"error": "static file not found"}, status_code=404)
 
-        # Health endpoint (legacy /api/health)
-        if path == "/api/health":
-            tools = list_tools()
-            self._send_json(200, {
-                "ok": True,
-                "engine": "MAI-Chat CLI Execution Engine",
-                "version": APP_VERSION,
-                "tools": tools,
-            })
-            return
+        return _serve_static
 
-        # Approved tools listing
-        if path == "/api/tools":
-            self._send_json(200, {"tools": list_tools()})
-            return
+    for static_path, (static_filename, static_ct) in STATIC_ROUTES.items():
+        app.add_api_route(
+            static_path,
+            _make_static_handler(static_filename, static_ct),
+            methods=["GET"],
+            include_in_schema=False,
+        )
 
-        # Task history listing
-        if path == "/api/tasks":
-            try:
-                limit = int(query.get("limit", ["50"])[0])
-                offset = int(query.get("offset", ["0"])[0])
-            except ValueError:
-                limit, offset = 50, 0
-            tasks = self.manager.list_history(limit, offset)
-            self._send_json(200, {"tasks": tasks, "count": len(tasks)})
-            return
+    @app.get("/api/health")
+    def api_health() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "engine": "MAI-Chat CLI Execution Engine",
+            "version": APP_VERSION,
+            "tools": list_tools(),
+        }
 
-        # Thread listing: GET /api/threads
-        if path == "/api/threads":
-            try:
-                limit = int(query.get("limit", ["50"])[0])
-                offset = int(query.get("offset", ["0"])[0])
-            except ValueError:
-                limit, offset = 50, 0
-            threads = self.manager.db.list_threads(limit, offset)
-            self._send_json(200, {"threads": threads, "count": len(threads)})
-            return
+    @app.get("/api/tools")
+    def api_tools() -> dict[str, Any]:
+        return {"tools": list_tools()}
 
-        # Individual thread endpoints: GET /api/threads/<id>
-        if len(parts) == 3 and parts[0] == "api" and parts[1] == "threads":
-            thread_id = parts[2]
-            if not THREAD_ID_RE.match(thread_id):
-                self._send_json(400, {"error": "invalid thread id format"})
-                return
+    @app.get("/api/tasks")
+    def api_list_tasks(request: Request) -> dict[str, Any]:
+        limit, offset = _parse_pagination(request)
+        tasks = manager.list_history(limit, offset)
+        return {"tasks": tasks, "count": len(tasks)}
 
-            thread = self.manager.db.get_thread(thread_id)
-            if thread is None:
-                self._send_json(404, {"error": "thread not found"})
-                return
+    @app.get("/api/threads")
+    def api_list_threads(request: Request) -> dict[str, Any]:
+        limit, offset = _parse_pagination(request)
+        threads = manager.db.list_threads(limit, offset)
+        return {"threads": threads, "count": len(threads)}
 
-            messages = self.manager.db.list_thread_messages(thread_id, limit=200)
-            active_task_id = None
-            with self.manager._lock:
-                for t in self.manager._tasks.values():
-                    if t.thread_id == thread_id and t.status in ("queued", "running"):
-                        active_task_id = t.id
-                        break
+    @app.get("/api/threads/{thread_id}")
+    def api_get_thread(thread_id: str) -> UTF8JSONResponse:
+        if not THREAD_ID_RE.match(thread_id):
+            return UTF8JSONResponse({"error": "invalid thread id format"}, status_code=400)
+        thread = manager.db.get_thread(thread_id)
+        if thread is None:
+            return UTF8JSONResponse({"error": "thread not found"}, status_code=404)
 
-            self._send_json(200, {
+        messages = manager.db.list_thread_messages(thread_id, limit=200)
+        active_task_id = None
+        with manager._lock:
+            for t in manager._tasks.values():
+                if t.thread_id == thread_id and t.status in ("queued", "running"):
+                    active_task_id = t.id
+                    break
+
+        return UTF8JSONResponse(
+            {
                 "id": thread["id"],
                 "title": thread["title"],
                 "target_url": thread["target_url"],
                 "has_crawl_memory": thread["has_crawl_memory"],
                 "messages": messages,
                 "active_task_id": active_task_id,
-            })
-            return
+            },
+            status_code=200,
+        )
 
-        # Individual task endpoints: /api/tasks/<id>
-        if len(parts) >= 3 and parts[0] == "api" and parts[1] == "tasks":
-            task_id = parts[2]
-            if not TASK_ID_RE.match(task_id):
-                self._send_json(400, {"error": "invalid task id format"})
-                return
+    @app.get("/api/tasks/{task_id}")
+    def api_get_task(task_id: str) -> UTF8JSONResponse:
+        if not TASK_ID_RE.match(task_id):
+            return UTF8JSONResponse({"error": "invalid task id format"}, status_code=400)
+        task = manager.get(task_id)
+        if task is None:
+            return UTF8JSONResponse({"error": "task not found"}, status_code=404)
+        return UTF8JSONResponse(manager.view(task), status_code=200)
 
-            task = self.manager.get(task_id)
-            if task is None:
-                self._send_json(404, {"error": "task not found"})
-                return
+    @app.get("/api/tasks/{task_id}/details")
+    def api_get_task_details(task_id: str) -> UTF8JSONResponse:
+        if not TASK_ID_RE.match(task_id):
+            return UTF8JSONResponse({"error": "invalid task id format"}, status_code=400)
+        task = manager.get(task_id)
+        if task is None:
+            return UTF8JSONResponse({"error": "task not found"}, status_code=404)
+        view_data = manager.view(task)
+        exec_details = {}
+        if task.result and "execution" in task.result:
+            exec_details = task.result["execution"]
+        view_data["execution_details"] = exec_details
+        return UTF8JSONResponse(view_data, status_code=200)
 
-            # GET /api/tasks/<id>
-            if len(parts) == 3:
-                self._send_json(200, self.manager.view(task))
-                return
+    @app.get("/api/tasks/{task_id}/export")
+    def api_export_task(task_id: str, request: Request) -> Response:
+        if not TASK_ID_RE.match(task_id):
+            return UTF8JSONResponse({"error": "invalid task id format"}, status_code=400)
+        task = manager.get(task_id)
+        if task is None:
+            return UTF8JSONResponse({"error": "task not found"}, status_code=404)
+        fmt = request.query_params.get("format", "json")
+        content, c_type, filename = manager.export(task, fmt)
+        return Response(
+            content=content.encode("utf-8"),
+            status_code=200,
+            media_type=c_type,
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
 
-            # GET /api/tasks/<id>/details
-            if len(parts) == 4 and parts[3] == "details":
-                view_data = self.manager.view(task)
-                # Include full execution data if available
-                exec_details = {}
-                if task.result and "execution" in task.result:
-                    exec_details = task.result["execution"]
-                view_data["execution_details"] = exec_details
-                self._send_json(200, view_data)
-                return
+    @app.post(
+        "/api/tasks",
+        status_code=202,
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {
+                    "application/json": {
+                        "schema": _PromptSchema.model_json_schema(),
+                    }
+                },
+            }
+        },
+    )
+    def api_create_task(body: Annotated[dict[str, Any], Depends(read_json_required)]) -> UTF8JSONResponse:
+        prompt = body.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return UTF8JSONResponse({"error": "a non-empty 'prompt' is required"}, status_code=400)
+        if len(prompt) > MAX_PROMPT_CHARS:
+            return UTF8JSONResponse(
+                {"error": f"prompt must be {MAX_PROMPT_CHARS} characters or fewer"},
+                status_code=400,
+            )
+        try:
+            intent = parse_intent(prompt)
+        except IntentError as exc:
+            return UTF8JSONResponse({"error": str(exc)}, status_code=400)
+        except Exception:
+            log.exception("Unexpected error parsing intent")
+            return UTF8JSONResponse(
+                {"error": "An internal error occurred while parsing request."},
+                status_code=500,
+            )
 
-            # GET /api/tasks/<id>/export?format=json|csv|md
-            if len(parts) == 4 and parts[3] == "export":
-                fmt = query.get("format", ["json"])[0]
-                content, c_type, filename = self.manager.export(task, fmt)
-                self.send_response(200)
-                self.send_header("Content-Type", c_type)
-                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-                body_bytes = content.encode("utf-8")
-                self.send_header("Content-Length", str(len(body_bytes)))
-                self.send_header("Cache-Control", "no-store")
-                for name, value in SECURITY_HEADERS.items():
-                    self.send_header(name, value)
-                self.end_headers()
-                self.wfile.write(body_bytes)
-                self._log_request(200)
-                return
+        try:
+            task = manager.submit(prompt.strip(), intent)
+        except QueueFullError as exc:
+            return UTF8JSONResponse({"error": str(exc)}, status_code=429)
 
-        self._send_json(404, {"error": "not found"})
-
-    def do_POST(self) -> None:
-        self._req_start = time.monotonic()
-        client_ip = self.client_address[0]
-        if not _check_rate_limit(client_ip):
-            self._send_json(429, {"error": "Rate limit exceeded. Please wait a moment."})
-            return
-
-        path = urlsplit(self.path).path
-
-        # POST /api/tasks
-        if path == "/api/tasks":
-            body = self._read_json()
-            if body is None:
-                return
-            prompt = body.get("prompt")
-            if not isinstance(prompt, str) or not prompt.strip():
-                self._send_json(400, {"error": "a non-empty 'prompt' is required"})
-                return
-            if len(prompt) > MAX_PROMPT_CHARS:
-                self._send_json(400, {"error": f"prompt must be {MAX_PROMPT_CHARS} characters or fewer"})
-                return
-            try:
-                intent = parse_intent(prompt)
-            except IntentError as exc:
-                self._send_json(400, {"error": str(exc)})
-                return
-            except Exception:
-                log.exception("Unexpected error parsing intent")
-                self._send_json(500, {"error": "An internal error occurred while parsing request."})
-                return
-
-            try:
-                task = self.manager.submit(prompt.strip(), intent)
-            except QueueFullError as exc:
-                self._send_json(429, {"error": str(exc)})
-                return
-
-            plan_dict = intent.plan.to_dict() if intent.plan else None
-            self._send_json(202, {
+        plan_dict = intent.plan.to_dict() if intent.plan else None
+        return UTF8JSONResponse(
+            {
                 "id": task.id,
                 "status": task.status,
                 "interpretation": intent.describe(),
                 "plan": plan_dict,
                 "notes": list(intent.notes),
-            })
-            return
+            },
+            status_code=202,
+        )
 
-        # POST /api/threads
-        if path == "/api/threads":
-            body = self._read_json(optional=True)
-            if body is None:
-                return
-            if self.manager.db.count_threads() >= MAX_THREADS:
-                self._send_json(429, {"error": "Thread limit reached. Delete an old thread."})
-                return
-            title = body.get("title", "") if isinstance(body, dict) else ""
-            if not isinstance(title, str):
-                title = ""
-            thread_id = uuid.uuid4().hex
-            now = time.time()
-            self.manager.db.create_thread(thread_id, title[:80], now=now)
-            self._send_json(201, {
+    @app.post(
+        "/api/threads",
+        status_code=201,
+        openapi_extra={
+            "requestBody": {
+                "required": False,
+                "content": {
+                    "application/json": {
+                        "schema": _ThreadCreateSchema.model_json_schema(),
+                    }
+                },
+            }
+        },
+    )
+    def api_create_thread(body: Annotated[dict[str, Any], Depends(read_json_optional)]) -> UTF8JSONResponse:
+        if manager.db.count_threads() >= MAX_THREADS:
+            return UTF8JSONResponse(
+                {"error": "Thread limit reached. Delete an old thread."},
+                status_code=429,
+            )
+        title = body.get("title", "") if isinstance(body, dict) else ""
+        if not isinstance(title, str):
+            title = ""
+        thread_id = uuid.uuid4().hex
+        now = time.time()
+        manager.db.create_thread(thread_id, title[:80], now=now)
+        return UTF8JSONResponse(
+            {
                 "id": thread_id,
                 "title": title[:80],
                 "created_at": now,
-            })
-            return
+            },
+            status_code=201,
+        )
 
-        parts = [p for p in path.split("/") if p]
+    @app.post(
+        "/api/threads/{thread_id}/messages",
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {
+                    "application/json": {
+                        "schema": _PromptSchema.model_json_schema(),
+                    }
+                },
+            }
+        },
+    )
+    def api_post_thread_message(
+        thread_id: str,
+        body: Annotated[dict[str, Any], Depends(read_json_required)],
+    ) -> UTF8JSONResponse:
+        if not THREAD_ID_RE.match(thread_id):
+            return UTF8JSONResponse({"error": "invalid thread id format"}, status_code=400)
 
-        # POST /api/threads/<id>/messages
-        if len(parts) == 4 and parts[0] == "api" and parts[1] == "threads" and parts[3] == "messages":
-            thread_id = parts[2]
-            if not THREAD_ID_RE.match(thread_id):
-                self._send_json(400, {"error": "invalid thread id format"})
-                return
+        thread = manager.db.get_thread(thread_id)
+        if thread is None:
+            return UTF8JSONResponse({"error": "thread not found"}, status_code=404)
 
-            thread = self.manager.db.get_thread(thread_id)
-            if thread is None:
-                self._send_json(404, {"error": "thread not found"})
-                return
+        prompt = body.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return UTF8JSONResponse({"error": "a non-empty 'prompt' is required"}, status_code=400)
+        if len(prompt) > MAX_PROMPT_CHARS:
+            return UTF8JSONResponse(
+                {"error": f"prompt must be {MAX_PROMPT_CHARS} characters or fewer"},
+                status_code=400,
+            )
 
-            body = self._read_json()
-            if body is None:
-                return
-            prompt = body.get("prompt")
-            if not isinstance(prompt, str) or not prompt.strip():
-                self._send_json(400, {"error": "a non-empty 'prompt' is required"})
-                return
-            if len(prompt) > MAX_PROMPT_CHARS:
-                self._send_json(400, {"error": f"prompt must be {MAX_PROMPT_CHARS} characters or fewer"})
-                return
+        with manager._lock:
+            for t in manager._tasks.values():
+                if t.thread_id == thread_id and t.status in ("queued", "running"):
+                    metrics.inc("thread_busy_rejections_total")
+                    return UTF8JSONResponse(
+                        {"error": "Wait for the current answer to finish."},
+                        status_code=409,
+                    )
 
-            # Check if thread is currently busy
-            with self.manager._lock:
-                for t in self.manager._tasks.values():
-                    if t.thread_id == thread_id and t.status in ("queued", "running"):
-                        metrics.inc("thread_busy_rejections_total")
-                        self._send_json(409, {"error": "Wait for the current answer to finish."})
-                        return
+        try:
+            decision = route_thread_message(prompt.strip(), thread["context"])
+        except IntentError as exc:
+            return UTF8JSONResponse({"error": str(exc)}, status_code=400)
+        except Exception:
+            log.exception("Unexpected error routing thread message")
+            return UTF8JSONResponse(
+                {"error": "An internal error occurred while routing message."},
+                status_code=500,
+            )
 
-            try:
-                decision = route_thread_message(prompt.strip(), thread["context"])
-            except IntentError as exc:
-                self._send_json(400, {"error": str(exc)})
-                return
-            except Exception:
-                log.exception("Unexpected error routing thread message")
-                self._send_json(500, {"error": "An internal error occurred while routing message."})
-                return
-
-            if decision.action == "needs_url":
-                msg_id = uuid.uuid4().hex
-                now = time.time()
-                msg_text = decision.message or ""
-                self.manager.db.add_thread_message(msg_id, thread_id, "assistant", msg_text, task_id=None, now=now)
-                self._send_json(200, {
+        if decision.action == "needs_url":
+            msg_id = uuid.uuid4().hex
+            now = time.time()
+            msg_text = decision.message or ""
+            manager.db.add_thread_message(
+                msg_id,
+                thread_id,
+                "assistant",
+                msg_text,
+                task_id=None,
+                now=now,
+            )
+            return UTF8JSONResponse(
+                {
                     "thread_id": thread_id,
                     "route": "needs_url",
                     "decision": "needs_url",
@@ -408,21 +624,24 @@ class ChatHandler(BaseHTTPRequestHandler):
                         "task_id": None,
                         "created_at": now,
                     },
-                })
-                return
+                },
+                status_code=200,
+            )
 
-            if decision.action == "followup":
-                question = decision.question or prompt.strip()
-                try:
-                    task = self.manager.submit_followup(thread_id, prompt.strip(), question)
-                except ThreadBusyError:
-                    self._send_json(409, {"error": "Wait for the current answer to finish."})
-                    return
-                except QueueFullError as exc:
-                    self._send_json(429, {"error": str(exc)})
-                    return
+        if decision.action == "followup":
+            question = decision.question or prompt.strip()
+            try:
+                task = manager.submit_followup(thread_id, prompt.strip(), question)
+            except ThreadBusyError:
+                return UTF8JSONResponse(
+                    {"error": "Wait for the current answer to finish."},
+                    status_code=409,
+                )
+            except QueueFullError as exc:
+                return UTF8JSONResponse({"error": str(exc)}, status_code=429)
 
-                self._send_json(202, {
+            return UTF8JSONResponse(
+                {
                     "id": task.id,
                     "task_id": task.id,
                     "thread_id": thread_id,
@@ -433,22 +652,25 @@ class ChatHandler(BaseHTTPRequestHandler):
                     "interpretation": task.intent.describe(),
                     "plan": None,
                     "notes": list(task.intent.notes),
-                })
-                return
+                },
+                status_code=202,
+            )
 
-            if decision.action == "crawl":
-                assert decision.intent is not None
-                try:
-                    task = self.manager.submit(prompt.strip(), decision.intent, thread_id=thread_id)
-                except ThreadBusyError:
-                    self._send_json(409, {"error": "Wait for the current answer to finish."})
-                    return
-                except QueueFullError as exc:
-                    self._send_json(429, {"error": str(exc)})
-                    return
+        if decision.action == "crawl":
+            assert decision.intent is not None
+            try:
+                task = manager.submit(prompt.strip(), decision.intent, thread_id=thread_id)
+            except ThreadBusyError:
+                return UTF8JSONResponse(
+                    {"error": "Wait for the current answer to finish."},
+                    status_code=409,
+                )
+            except QueueFullError as exc:
+                return UTF8JSONResponse({"error": str(exc)}, status_code=429)
 
-                plan_dict = decision.intent.plan.to_dict() if decision.intent.plan else None
-                self._send_json(202, {
+            plan_dict = decision.intent.plan.to_dict() if decision.intent.plan else None
+            return UTF8JSONResponse(
+                {
                     "id": task.id,
                     "task_id": task.id,
                     "thread_id": thread_id,
@@ -459,140 +681,115 @@ class ChatHandler(BaseHTTPRequestHandler):
                     "interpretation": decision.intent.describe(),
                     "plan": plan_dict,
                     "notes": list(decision.intent.notes),
-                })
-                return
+                },
+                status_code=202,
+            )
 
-        # POST /api/tasks/<id>/cancel
-        if len(parts) == 4 and parts[0] == "api" and parts[1] == "tasks" and parts[3] == "cancel":
-            task_id = parts[2]
-            if not TASK_ID_RE.match(task_id):
-                self._send_json(400, {"error": "invalid task id format"})
-                return
-            cancelled_task = self.manager.cancel(task_id)
-            if cancelled_task is None:
-                self._send_json(404, {"error": "task not found"})
-            else:
-                self._send_json(200, self.manager.view(cancelled_task))
-            return
+        return UTF8JSONResponse({"error": "not found"}, status_code=404)
 
-        self._send_json(404, {"error": "not found"})
+    @app.post("/api/tasks/{task_id}/cancel")
+    def api_cancel_task(task_id: str) -> UTF8JSONResponse:
+        if not TASK_ID_RE.match(task_id):
+            return UTF8JSONResponse({"error": "invalid task id format"}, status_code=400)
+        cancelled_task = manager.cancel(task_id)
+        if cancelled_task is None:
+            return UTF8JSONResponse({"error": "task not found"}, status_code=404)
+        return UTF8JSONResponse(manager.view(cancelled_task), status_code=200)
 
-    def do_DELETE(self) -> None:
-        self._req_start = time.monotonic()
-        client_ip = self.client_address[0]
-        if not _check_rate_limit(client_ip):
-            self._send_json(429, {"error": "Rate limit exceeded. Please wait a moment."})
-            return
+    @app.delete("/api/threads/{thread_id}")
+    def api_delete_thread(thread_id: str) -> UTF8JSONResponse:
+        if not THREAD_ID_RE.match(thread_id):
+            return UTF8JSONResponse({"error": "invalid thread id format"}, status_code=400)
+        thread = manager.db.get_thread(thread_id)
+        if thread is None:
+            return UTF8JSONResponse({"error": "thread not found"}, status_code=404)
 
-        path = urlsplit(self.path).path
-        parts = [p for p in path.split("/") if p]
-        if len(parts) == 3 and parts[0] == "api" and parts[1] == "threads":
-            thread_id = parts[2]
-            if not THREAD_ID_RE.match(thread_id):
-                self._send_json(400, {"error": "invalid thread id format"})
-                return
-            thread = self.manager.db.get_thread(thread_id)
-            if thread is None:
-                self._send_json(404, {"error": "thread not found"})
-                return
+        with manager._lock:
+            for t in manager._tasks.values():
+                if t.thread_id == thread_id and t.status not in (
+                    "succeeded",
+                    "partial",
+                    "failed",
+                    "cancelled",
+                    "timed_out",
+                ):
+                    t.cancel_event.set()
+                    t.progress.append("Task cancelled due to thread deletion")
+                    manager.db.update_task_progress(
+                        t.id,
+                        None,
+                        "Task cancelled due to thread deletion",
+                    )
 
-            # Cancel any running task in that thread first
-            with self.manager._lock:
-                for t in self.manager._tasks.values():
-                    if t.thread_id == thread_id and t.status not in ("succeeded", "partial", "failed", "cancelled", "timed_out"):
-                        t.cancel_event.set()
-                        t.progress.append("Task cancelled due to thread deletion")
-                        self.manager.db.update_task_progress(t.id, None, "Task cancelled due to thread deletion")
+        deleted = manager.db.delete_thread(thread_id)
+        if deleted:
+            return UTF8JSONResponse({"deleted": True}, status_code=200)
+        return UTF8JSONResponse({"error": "thread not found"}, status_code=404)
 
-            deleted = self.manager.db.delete_thread(thread_id)
-            if deleted:
-                self._send_json(200, {"deleted": True})
-            else:
-                self._send_json(404, {"error": "thread not found"})
-            return
+    return app
 
-        self._send_json(404, {"error": "not found"})
 
-    # ----- Helpers ---------------------------------------------------------
+class MAIChatServer:
+    """Uvicorn-backed HTTP server adapter with coordinated TaskManager lifecycle."""
 
-    def _read_json(self, optional: bool = False) -> dict | None:
+    def __init__(
+        self,
+        manager: TaskManager,
+        app: FastAPI,
+        sock: socket.socket,
+        uvicorn_server: uvicorn.Server,
+    ) -> None:
+        self.manager = manager
+        self.app = app
+        self._socket = sock
+        self.server_address: tuple[str, int] = sock.getsockname()[:2]
+        self._uvicorn_server = uvicorn_server
+        self._stopped = threading.Event()
+
+    def serve_forever(self) -> None:
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            length = -1
-        if length > MAX_BODY_BYTES:
-            self._send_json(413, {"error": f"request body must be at most {MAX_BODY_BYTES} bytes"})
-            return None
-        if length <= 0:
-            if optional:
-                return {}
-            self._send_json(400, {"error": "a JSON request body is required"})
-            return None
-        try:
-            raw_body = self.rfile.read(length)
-            body = json.loads(raw_body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            self._send_json(400, {"error": "the request body is not valid JSON"})
-            return None
-        if not isinstance(body, dict):
-            self._send_json(400, {"error": "the request body must be a JSON object"})
-            return None
-        return body
+            self._uvicorn_server.run(sockets=[self._socket])
+        finally:
+            self._stopped.set()
 
-    def _send_json(self, status: int, payload: dict) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self._send_bytes(status, body, "application/json; charset=utf-8")
-
-    def _log_request(self, status: int) -> None:
-        duration = round(time.monotonic() - getattr(self, "_req_start", time.monotonic()), 4)
-        safe_path = redact_secrets(urlsplit(self.path).path)
-        status_class = f"{status // 100}xx"
-        metrics.inc("http_requests_total", method=self.command, status_class=status_class)
-        log.info(
-            "http_request",
-            extra={
-                "method": self.command,
-                "path": safe_path,
-                "status": status,
-                "duration": duration,
-            },
-        )
-
-    def _send_bytes(self, status: int, body: bytes, content_type: str) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        for name, value in SECURITY_HEADERS.items():
-            self.send_header(name, value)
-        self.end_headers()
-        self.wfile.write(body)
-        self._log_request(status)
-
-    def log_message(self, fmt: str, *args) -> None:
-        return
-
-
-class MAIChatServer(ThreadingHTTPServer):
-    """Threading HTTP server with coordinated TaskManager lifecycle management."""
-
-    manager: TaskManager
+    def shutdown(self) -> None:
+        self._uvicorn_server.should_exit = True
+        self._stopped.wait(timeout=5.0)
 
     def server_close(self) -> None:
-        if hasattr(self, "manager") and self.manager:
-            try:
-                self.manager.shutdown()
-            except Exception:
-                log.exception("Error shutting down TaskManager during server_close")
-        super().server_close()
+        try:
+            self.manager.shutdown()
+        except Exception:
+            log.exception("Error shutting down TaskManager during server_close")
+        try:
+            self._socket.close()
+        except OSError:
+            pass
 
 
 def create_server(host: str = "127.0.0.1", port: int = 8000, db_path: str | None = None) -> MAIChatServer:
     enforce_startup_safety(host)
-    httpd = MAIChatServer((host, port), ChatHandler)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((host, port))
+    sock.listen(128)
+    sock.setblocking(False)
+    bound_port = sock.getsockname()[1]
+
     db = Database(db_path) if db_path else None
-    httpd.manager = TaskManager(db=db)
-    return httpd
+    manager = TaskManager(db=db)
+    app = create_app(manager)
+    config = uvicorn.Config(
+        app,
+        host=host,
+        port=bound_port,
+        access_log=False,
+        server_header=False,
+        log_config=None,
+        timeout_graceful_shutdown=3,
+    )
+    uvicorn_server = uvicorn.Server(config)
+    return MAIChatServer(manager=manager, app=app, sock=sock, uvicorn_server=uvicorn_server)
 
 
 def main() -> None:
