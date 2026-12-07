@@ -500,9 +500,6 @@ class SessionIsolationApiTests(unittest.TestCase):
 
     def test_fail_closed_when_session_id_missing(self) -> None:
         # Exercise every /api/* route with _require_session_id failing closed when session_id is missing
-        from starlette.testclient import TestClient  # type: ignore[import-not-found]
-        _ = TestClient
-
         with mock.patch("app.server.verify_session_token", return_value=None):
             with mock.patch("app.server.generate_session_id", return_value=""):
                 c = CookieClient(self.base_url)
