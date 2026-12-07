@@ -8,6 +8,7 @@ Phase 1 covers:
 """
 from __future__ import annotations
 
+import http.cookiejar
 import json
 import sqlite3
 import sys
@@ -95,7 +96,7 @@ class ThreadDatabaseTests(unittest.TestCase):
             with db._connection() as c:
                 cur = c.execute("SELECT version, description FROM schema_versions ORDER BY version ASC")
                 versions = [r["version"] for r in cur.fetchall()]
-                self.assertEqual(versions, [1, 2, 3])
+                self.assertEqual(versions, [1, 2, 3, 4])
 
                 # Check threads and thread_messages tables exist
                 cur = c.execute("SELECT name FROM sqlite_master WHERE type='table'")
@@ -513,6 +514,13 @@ class ThreadApiTests(unittest.TestCase):
         cls._thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls._thread.start()
 
+    def setUp(self) -> None:
+        self._cookies = http.cookiejar.CookieJar()
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPCookieProcessor(self._cookies),
+        )
+
     @classmethod
     def tearDownClass(cls) -> None:
         cls.server.shutdown()
@@ -528,7 +536,7 @@ class ThreadApiTests(unittest.TestCase):
             headers={"Content-Type": "application/json"} if (payload is not None or raw_body is not None) else {},
         )
         try:
-            with urllib.request.urlopen(req, timeout=5.0) as resp:
+            with self._opener.open(req, timeout=5.0) as resp:
                 raw = resp.read()
                 return resp.status, json.loads(raw.decode("utf-8")) if raw else {}
         except urllib.error.HTTPError as exc:

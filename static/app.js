@@ -693,6 +693,13 @@
     chat.replaceChildren();
     const res = await api(`/api/threads/${threadId}`);
     if (!res.ok) {
+      if (res.status === 404) {
+        localStorage.removeItem("mai.activeThread");
+        activeThreadId = null;
+        activeThreadData = null;
+        renderWelcomeMessage();
+        return;
+      }
       chat.appendChild(make("div", "banner error", "Failed to load thread messages."));
       return;
     }

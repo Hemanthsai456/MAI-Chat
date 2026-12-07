@@ -9,6 +9,7 @@ sandbox has internet access and is skipped otherwise.
 from __future__ import annotations
 
 import functools
+import http.cookiejar
 import http.server
 import json
 import os
@@ -281,6 +282,11 @@ class EndToEndTests(unittest.TestCase):
         cls._env.start()
         cls.server = create_server("127.0.0.1", 0)
         cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+        cls._cookies = http.cookiejar.CookieJar()
+        cls._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPCookieProcessor(cls._cookies),
+        )
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 
     @classmethod
@@ -295,7 +301,7 @@ class EndToEndTests(unittest.TestCase):
         req = urllib.request.Request(self.base + path, data=data, method=method,
                                      headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with self._opener.open(req, timeout=10) as resp:
                 return resp.status, json.loads(resp.read())
         except urllib.error.HTTPError as exc:
             return exc.code, json.loads(exc.read())

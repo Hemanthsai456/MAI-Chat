@@ -38,6 +38,10 @@ from .report import (
     parse_crawler_output,
 )
 from .runner import run_approved_tool
+from .sessions import (
+    get_max_active_crawls_per_session,
+    get_max_crawls_per_session_per_hour,
+)
 from .validation import ValidationError, validate_public_url
 
 log = logging.getLogger("buildsprint.tasks")
@@ -68,6 +72,10 @@ class QueueFullError(Exception):
 
 class ThreadBusyError(QueueFullError):
     """Raised when a thread already has an active task in progress."""
+
+
+class SessionCrawlLimitError(QueueFullError):
+    """Raised when a session exceeds active or hourly crawl limits."""
 
 
 @dataclass
@@ -102,6 +110,7 @@ class Task:
     completed_at: float | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
     thread_id: str | None = None
+    session_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.stages:
@@ -161,7 +170,13 @@ class TaskManager:
             t.start()
             self._workers.append(t)
 
-    def submit(self, prompt: str, intent: Intent, thread_id: str | None = None) -> Task:
+    def submit(
+        self,
+        prompt: str,
+        intent: Intent,
+        thread_id: str | None = None,
+        session_id: str | None = None,
+    ) -> Task:
         """Submit a task using a transactional admission sequence.
 
         Guarantees:
@@ -173,7 +188,13 @@ class TaskManager:
            is never admitted to in-memory or worker queues.
         5. Locks are not held during database writes.
         """
-        task = Task(id=uuid.uuid4().hex, prompt=prompt, intent=intent, thread_id=thread_id)
+        task = Task(
+            id=uuid.uuid4().hex,
+            prompt=prompt,
+            intent=intent,
+            thread_id=thread_id,
+            session_id=session_id,
+        )
         self._set_stage(task, "request_received", "completed", "Request accepted and assigned ID")
         self._set_stage(task, "intent_interpreted", "completed", intent.describe())
         self._set_stage(task, "plan_prepared", "completed", f"Tool site-crawler with limit {intent.max_pages} pages")
@@ -196,6 +217,7 @@ class TaskManager:
             progress_json=json.dumps(task.progress),
             stages_json=json.dumps([s.to_dict() for s in task.stages.values()]),
             thread_id=thread_id,
+            session_id=session_id,
         )
 
         # Step 1: Atomic capacity check and slot reservation
@@ -207,14 +229,30 @@ class TaskManager:
                     if t.thread_id == thread_id and t.status in ("queued", "running"):
                         metrics.inc("thread_busy_rejections_total")
                         raise ThreadBusyError(f"Thread '{thread_id}' already has a task in progress.")
+            if session_id is not None and intent.task_type != TASK_FOLLOWUP:
+                active_for_session = sum(
+                    1
+                    for t in self._tasks.values()
+                    if t.session_id == session_id
+                    and t.intent.task_type != TASK_FOLLOWUP
+                    and t.status in ("queued", "running")
+                )
+                if active_for_session >= get_max_active_crawls_per_session():
+                    raise SessionCrawlLimitError("You already have an active crawl in progress. Wait for it to finish.")
             waiting_count = self._reserved_count + self._queue.qsize()
             if waiting_count >= self.queue_capacity:
                 metrics.inc("queue_rejections_total")
                 raise QueueFullError("Task queue is at maximum capacity. Please retry shortly.")
             self._reserved_count += 1
 
-        # Step 2: Database persistence outside the lock (avoids holding lock during I/O)
+        # Step 2: Hourly session crawl cap and database persistence outside the lock
         try:
+            if session_id is not None and intent.task_type != TASK_FOLLOWUP:
+                recent = self.db.count_recent_crawls(session_id, time.time() - 3600.0)
+                if recent >= get_max_crawls_per_session_per_hour():
+                    raise SessionCrawlLimitError(
+                        "Hourly crawl limit reached for this session. Please try again later."
+                    )
             self.db.save_task(record)
         except Exception:
             with self._lock:
@@ -247,9 +285,15 @@ class TaskManager:
 
         return task
 
-    def submit_followup(self, thread_id: str, prompt: str, question: str) -> Task:
+    def submit_followup(
+        self,
+        thread_id: str,
+        prompt: str,
+        question: str,
+        session_id: str | None = None,
+    ) -> Task:
         """Submit a follow-up question in an existing conversation thread."""
-        thread = self.db.get_thread(thread_id)
+        thread = self.db.get_thread(thread_id, session_id=session_id)
         if not thread:
             raise ValueError(f"Thread '{thread_id}' does not exist.")
 
@@ -260,7 +304,13 @@ class TaskManager:
             max_pages=0,
             notes=(question,),
         )
-        task = Task(id=uuid.uuid4().hex, prompt=prompt, intent=intent, thread_id=thread_id)
+        task = Task(
+            id=uuid.uuid4().hex,
+            prompt=prompt,
+            intent=intent,
+            thread_id=thread_id,
+            session_id=session_id,
+        )
         self._set_stage(task, "request_received", "completed", "Follow-up question received")
         self._set_stage(task, "intent_interpreted", "completed", f"Follow-up: {question[:80]}")
         self._set_stage(task, "plan_prepared", "completed", "Answer from thread crawl memory without new crawl")
@@ -278,6 +328,7 @@ class TaskManager:
             progress_json=json.dumps(task.progress),
             stages_json=json.dumps([s.to_dict() for s in task.stages.values()]),
             thread_id=thread_id,
+            session_id=session_id,
         )
 
         with self._lock:
@@ -325,14 +376,16 @@ class TaskManager:
 
         return task
 
-    def get(self, task_id: str) -> Task | None:
+    def get(self, task_id: str, session_id: str | None = None) -> Task | None:
         """Look up task in memory, falling back to SQLite database."""
         with self._lock:
             in_memory = self._tasks.get(task_id)
             if in_memory:
+                if session_id is not None and in_memory.session_id != session_id:
+                    return None
                 return in_memory
 
-        record = self.db.get_task(task_id)
+        record = self.db.get_task(task_id, session_id=session_id)
         if not record:
             return None
 
@@ -397,18 +450,24 @@ class TaskManager:
             started_at=record.started_at,
             completed_at=record.completed_at,
             thread_id=record.thread_id,
+            session_id=record.session_id,
         )
         with self._lock:
             self._tasks[task.id] = task
         return task
 
-    def list_history(self, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+    def list_history(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        session_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         """List tasks from persistent storage."""
-        return self.db.list_tasks(limit, offset)
+        return self.db.list_tasks(limit, offset, session_id=session_id)
 
-    def cancel(self, task_id: str) -> Task | None:
+    def cancel(self, task_id: str, session_id: str | None = None) -> Task | None:
         """Request cancellation of a running or queued task."""
-        task = self.get(task_id)
+        task = self.get(task_id, session_id=session_id)
         if task is None:
             return None
         with self._lock:
@@ -417,6 +476,19 @@ class TaskManager:
                 task.progress.append("Cancellation requested by user")
                 self.db.update_task_progress(task.id, None, "Cancellation requested by user")
         return task
+
+    def cancel_session_tasks(self, session_id: str) -> int:
+        """Cancel and evict all in-memory tasks belonging to a session."""
+        cancelled = 0
+        with self._lock:
+            to_remove = [tid for tid, t in self._tasks.items() if t.session_id == session_id]
+            for tid in to_remove:
+                t = self._tasks.pop(tid)
+                if t.status not in TERMINAL_STATES:
+                    t.cancel_event.set()
+                    t.progress.append("Task cancelled due to session deletion")
+                    cancelled += 1
+        return cancelled
 
     def view(self, task: Task) -> dict[str, Any]:
         """Generate structured view for API response."""

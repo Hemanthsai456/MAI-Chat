@@ -129,7 +129,8 @@ MAI-Chat solves these issues through a strictly bounded, isolated, and internall
 - **Durable Conversation State:** Threads and messages persist in SQLite (migration `v3`), enforced by `PRAGMA foreign_keys = ON`. Thread deletion cascades to delete all messages.
 - **Thread Concurrency Guard:** A thread can have at most one executing task at a time. If a user or client submits a task while a task is running in that thread, the request is rejected with HTTP 409 (`ThreadBusyError`).
 - **Bounded Resource Limits:**
-  - Maximum 200 threads per server instance (HTTP 429 if capacity is reached).
+  - Maximum 20 threads per session by default (`MAX_THREADS_PER_SESSION`, HTTP 429 if capacity is reached), plus per-session active (`MAX_ACTIVE_CRAWLS_PER_SESSION`) and hourly (`MAX_CRAWLS_PER_SESSION_PER_HOUR`) crawl caps.
+  - Anonymous signed sessions (`SESSION_SECRET`, `SESSION_TTL_DAYS`) isolate threads and tasks per browser; expired sessions and legacy unowned rows are purged on startup and opportunistically every 10 minutes.
   - Crawl memory capped at 2 MB JSON payload per thread.
   - Conversation history stored in thread context is capped at 20 turns, each at 1000 characters maximum.
 - **Contextual Message Routing:**

@@ -238,6 +238,14 @@ Detailed threat models and defense-in-depth controls are documented in [docs/SEC
 | `LLM_API_BASE` | `https://api.openai.com/v1` | Optional API base URL for LLM planner. |
 | `LLM_MODEL` | `gpt-3.5-turbo` | Optional model name for LLM planner. |
 | `BUILDSPRINT_ALLOW_PRIVATE_TARGETS` | *unset* | **Offline testing only.** Allows crawling `127.0.0.1` fixture servers. |
+| `SESSION_SECRET` | *ephemeral* | HMAC-SHA256 secret for signing `mai_session` cookies. |
+| `SESSION_TTL_DAYS` | `7` | Sliding anonymous session expiration in days. |
+| `TRUSTED_PROXY_COUNT` | `0` | Trusted reverse-proxy hop count (`1` on Render) for `X-Forwarded-For` and `X-Forwarded-Proto`. |
+| `MAX_THREADS_PER_SESSION` | `20` | Maximum threads per session. |
+| `MAX_ACTIVE_CRAWLS_PER_SESSION` | `1` | Maximum concurrent active crawls per session. |
+| `MAX_CRAWLS_PER_SESSION_PER_HOUR` | `10` | Maximum crawls per session per hour. |
+| `MAX_NEW_SESSIONS_PER_IP_PER_HOUR` | `30` | Maximum new persisted sessions created per IP per hour. |
+| `ALLOWED_ORIGINS` | *unset* | Optional comma-separated allowed `Origin` values for CSRF checks. |
 
 ---
 

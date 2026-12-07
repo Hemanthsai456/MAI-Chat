@@ -4,6 +4,9 @@
 
 Base URL: `http://127.0.0.1:8000`
 
+### Anonymous Sessions & Isolation
+All `/api/*` endpoints are scoped to an anonymous signed session cookie (`mai_session`, `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` on HTTPS). Cookies are issued lazily on the first `/api/*` request. Accessing another session's task or thread ID returns `404` with the same JSON body as an unknown ID.
+
 ---
 
 ## 1. System & Engine Endpoints
@@ -392,3 +395,28 @@ Submits a user prompt to a conversation thread. The engine validates the prompt,
 - `409 Conflict`: Thread is busy executing another task. Concurrent tasks in the same thread are rejected.
 - `413 Payload Too Large`: Request body exceeds 8192 bytes.
 - `429 Too Many Requests`: Global task queue capacity reached.
+
+---
+
+## 5. Session Management & Environment Variables
+
+### `DELETE /api/session`
+Deletes the current session's threads, messages, and tasks, cancels its active tasks, and clears the `mai_session` cookie (`Max-Age=0`). Note: resetting a session also clears that browser's per-session hourly crawl counter (bounded by `MAX_NEW_SESSIONS_PER_IP_PER_HOUR` and the per-IP rate-limit backstop).
+
+**Response (200 OK):**
+```json
+{
+  "deleted": true
+}
+```
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SESSION_SECRET` | *ephemeral* | HMAC-SHA256 key for signing `mai_session` cookies. |
+| `SESSION_TTL_DAYS` | `7` | Sliding session lifetime in days. |
+| `TRUSTED_PROXY_COUNT` | `0` | Number of trusted reverse proxies for `X-Forwarded-For` / `X-Forwarded-Proto`. |
+| `MAX_THREADS_PER_SESSION` | `20` | Maximum threads per session before HTTP `429`. |
+| `MAX_ACTIVE_CRAWLS_PER_SESSION` | `1` | Maximum concurrent active crawls per session before HTTP `429`. |
+| `MAX_CRAWLS_PER_SESSION_PER_HOUR` | `10` | Maximum crawls per session per hour before HTTP `429`. |
+| `MAX_NEW_SESSIONS_PER_IP_PER_HOUR` | `30` | Maximum new persisted sessions created per IP per hour before HTTP `429`. |
+| `ALLOWED_ORIGINS` | *unset* | Optional comma-separated list of additional allowed `Origin` values for CSRF checks. |

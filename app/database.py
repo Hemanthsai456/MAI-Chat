@@ -41,6 +41,7 @@ class TaskRecord:
     progress_json: str = "[]"
     stages_json: str = "[]"
     thread_id: str | None = None
+    session_id: str | None = None
 
     @property
     def intent(self) -> dict[str, Any]:
@@ -156,10 +157,36 @@ def _migration_v3(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_thread_id ON tasks(thread_id)")
 
 
+def _migration_v4(conn: sqlite3.Connection) -> None:
+    """Version 4: Add sessions table and session_id ownership columns on threads and tasks."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sessions (
+            id           TEXT PRIMARY KEY,
+            created_at   REAL NOT NULL,
+            last_seen_at REAL NOT NULL,
+            expires_at   REAL NOT NULL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at)")
+
+    t_cols = [row[1] for row in conn.execute("PRAGMA table_info(threads)").fetchall()]
+    if "session_id" not in t_cols:
+        conn.execute("ALTER TABLE threads ADD COLUMN session_id TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_threads_session_id ON threads(session_id)")
+
+    task_cols = [row[1] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()]
+    if "session_id" not in task_cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN session_id TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_session_id ON tasks(session_id)")
+
+
 MIGRATIONS = [
     (1, "Create base tasks table and indexes", _migration_v1),
     (2, "Add stages_json column for historical stage timeline persistence", _migration_v2),
     (3, "Add conversation threads and thread messages", _migration_v3),
+    (4, "Add anonymous sessions table and session_id ownership columns", _migration_v4),
 ]
 
 
@@ -323,8 +350,8 @@ class Database:
                 INSERT OR REPLACE INTO tasks (
                     id, prompt, task_type, target_url, status, tool,
                     created_at, started_at, completed_at, duration_s, exit_code,
-                    intent_json, plan_json, result_json, error_json, progress_json, stages_json, thread_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    intent_json, plan_json, result_json, error_json, progress_json, stages_json, thread_id, session_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.id,
@@ -345,6 +372,7 @@ class Database:
                     record.progress_json,
                     record.stages_json,
                     record.thread_id,
+                    record.session_id,
                 ),
             )
 
@@ -453,9 +481,15 @@ class Database:
                     ),
                 )
 
-    def get_task(self, task_id: str) -> TaskRecord | None:
+    def get_task(self, task_id: str, session_id: str | None = None) -> TaskRecord | None:
         with self._connection() as conn:
-            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if session_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM tasks WHERE id = ? AND session_id = ?",
+                    (task_id, session_id),
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if not row:
                 return None
             keys = row.keys()
@@ -478,20 +512,41 @@ class Database:
                 progress_json=row["progress_json"],
                 stages_json=row["stages_json"] if "stages_json" in keys else "[]",
                 thread_id=row["thread_id"] if "thread_id" in keys else None,
+                session_id=row["session_id"] if "session_id" in keys else None,
             )
 
-    def list_tasks(self, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+    def list_tasks(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        session_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        bounded_limit = min(max(limit, 1), 200)
+        bounded_offset = max(offset, 0)
         with self._connection() as conn:
-            cursor = conn.execute(
-                """
-                SELECT id, prompt, task_type, target_url, status, tool,
-                       created_at, started_at, completed_at, duration_s, exit_code, thread_id
-                FROM tasks
-                ORDER BY created_at DESC
-                LIMIT ? OFFSET ?
-                """,
-                (min(max(limit, 1), 200), max(offset, 0)),
-            )
+            if session_id is not None:
+                cursor = conn.execute(
+                    """
+                    SELECT id, prompt, task_type, target_url, status, tool,
+                           created_at, started_at, completed_at, duration_s, exit_code, thread_id
+                    FROM tasks
+                    WHERE session_id = ?
+                    ORDER BY created_at DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (session_id, bounded_limit, bounded_offset),
+                )
+            else:
+                cursor = conn.execute(
+                    """
+                    SELECT id, prompt, task_type, target_url, status, tool,
+                           created_at, started_at, completed_at, duration_s, exit_code, thread_id
+                    FROM tasks
+                    ORDER BY created_at DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (bounded_limit, bounded_offset),
+                )
             results = []
             for r in cursor.fetchall():
                 results.append({
@@ -510,35 +565,74 @@ class Database:
                 })
             return results
 
+    def count_recent_crawls(self, session_id: str, since_ts: float) -> int:
+        """Count non-followup crawl tasks created by a session since the given timestamp."""
+        with self._connection() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS total
+                FROM tasks
+                WHERE session_id = ? AND task_type != 'thread_followup' AND created_at >= ?
+                """,
+                (session_id, since_ts),
+            ).fetchone()
+            return row["total"] if row else 0
+
     # -----------------------------------------------------------------------
     # Conversation Threads & Thread Messages
     # -----------------------------------------------------------------------
 
-    def create_thread(self, thread_id: str, title: str = "", now: float | None = None) -> None:
+    def create_thread(
+        self,
+        thread_id: str,
+        title: str = "",
+        now: float | None = None,
+        session_id: str | None = None,
+    ) -> None:
         """Create a new conversation thread."""
         now = now if now is not None else time.time()
         with self._connection() as conn:
             conn.execute(
                 """
-                INSERT INTO threads (id, title, created_at, updated_at, context_json)
-                VALUES (?, ?, ?, ?, '{}')
+                INSERT INTO threads (id, title, created_at, updated_at, context_json, session_id)
+                VALUES (?, ?, ?, ?, '{}', ?)
                 """,
-                (thread_id, (title or "")[:80], now, now),
+                (thread_id, (title or "")[:80], now, now, session_id),
             )
 
-    def list_threads(self, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+    def list_threads(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        session_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         """List threads with message count and target URL ordered by updated_at DESC."""
+        bounded_limit = min(max(limit, 1), 200)
+        bounded_offset = max(offset, 0)
         with self._connection() as conn:
-            cursor = conn.execute(
-                """
-                SELECT t.id, t.title, t.created_at, t.updated_at, t.context_json,
-                       (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id) AS message_count
-                FROM threads t
-                ORDER BY t.updated_at DESC
-                LIMIT ? OFFSET ?
-                """,
-                (min(max(limit, 1), 200), max(offset, 0)),
-            )
+            if session_id is not None:
+                cursor = conn.execute(
+                    """
+                    SELECT t.id, t.title, t.created_at, t.updated_at, t.context_json,
+                           (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id) AS message_count
+                    FROM threads t
+                    WHERE t.session_id = ?
+                    ORDER BY t.updated_at DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (session_id, bounded_limit, bounded_offset),
+                )
+            else:
+                cursor = conn.execute(
+                    """
+                    SELECT t.id, t.title, t.created_at, t.updated_at, t.context_json,
+                           (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id) AS message_count
+                    FROM threads t
+                    ORDER BY t.updated_at DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (bounded_limit, bounded_offset),
+                )
             results = []
             for r in cursor.fetchall():
                 context = {}
@@ -556,18 +650,29 @@ class Database:
                 })
             return results
 
-    def get_thread(self, thread_id: str) -> dict[str, Any] | None:
+    def get_thread(self, thread_id: str, session_id: str | None = None) -> dict[str, Any] | None:
         """Retrieve thread metadata, parsed crawl memory context, and message count."""
         with self._connection() as conn:
-            row = conn.execute(
-                """
-                SELECT t.id, t.title, t.created_at, t.updated_at, t.context_json,
-                       (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id) AS message_count
-                FROM threads t
-                WHERE t.id = ?
-                """,
-                (thread_id,),
-            ).fetchone()
+            if session_id is not None:
+                row = conn.execute(
+                    """
+                    SELECT t.id, t.title, t.created_at, t.updated_at, t.context_json,
+                           (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id) AS message_count
+                    FROM threads t
+                    WHERE t.id = ? AND t.session_id = ?
+                    """,
+                    (thread_id, session_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT t.id, t.title, t.created_at, t.updated_at, t.context_json,
+                           (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id) AS message_count
+                    FROM threads t
+                    WHERE t.id = ?
+                    """,
+                    (thread_id,),
+                ).fetchone()
             if not row:
                 return None
             context = {}
@@ -586,11 +691,32 @@ class Database:
                 "has_crawl_memory": bool(context.get("crawl_doc")),
             }
 
-    def delete_thread(self, thread_id: str) -> bool:
-        """Delete thread and cascade-delete its messages."""
+    def delete_thread(self, thread_id: str, session_id: str | None = None) -> bool:
+        """Delete thread and explicitly remove its messages in a single transaction."""
         with self._connection() as conn:
-            cursor = conn.execute("DELETE FROM threads WHERE id = ?", (thread_id,))
-            return cursor.rowcount > 0
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if session_id is not None:
+                    exists = conn.execute(
+                        "SELECT 1 FROM threads WHERE id = ? AND session_id = ?",
+                        (thread_id, session_id),
+                    ).fetchone()
+                    if not exists:
+                        conn.execute("COMMIT")
+                        return False
+                    conn.execute("DELETE FROM thread_messages WHERE thread_id = ?", (thread_id,))
+                    cursor = conn.execute(
+                        "DELETE FROM threads WHERE id = ? AND session_id = ?",
+                        (thread_id, session_id),
+                    )
+                else:
+                    conn.execute("DELETE FROM thread_messages WHERE thread_id = ?", (thread_id,))
+                    cursor = conn.execute("DELETE FROM threads WHERE id = ?", (thread_id,))
+                conn.execute("COMMIT")
+                return cursor.rowcount > 0
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
 
     def update_thread_title(self, thread_id: str, title: str, now: float | None = None) -> None:
         """Update thread title."""
@@ -679,8 +805,153 @@ class Database:
                 })
             return results
 
-    def count_threads(self) -> int:
+    def count_threads(self, session_id: str | None = None) -> int:
         """Count total threads for capacity limits."""
         with self._connection() as conn:
-            row = conn.execute("SELECT COUNT(*) AS total FROM threads").fetchone()
+            if session_id is not None:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS total FROM threads WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT COUNT(*) AS total FROM threads").fetchone()
             return row["total"] if row else 0
+
+    # -----------------------------------------------------------------------
+    # Anonymous Sessions
+    # -----------------------------------------------------------------------
+
+    def session_exists(self, session_id: str) -> bool:
+        """Return True if the session row exists in the database."""
+        with self._connection() as conn:
+            row = conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            return row is not None
+
+    def is_session_expired(self, session_id: str, now: float | None = None) -> bool:
+        """Return True if a persisted session exists and has passed its expiry timestamp."""
+        now = now if now is not None else time.time()
+        with self._connection() as conn:
+            row = conn.execute("SELECT expires_at FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            if not row:
+                return False
+            return float(row["expires_at"]) <= now
+
+    def ensure_session(self, session_id: str, now: float | None = None, ttl_s: float = 7 * 86400) -> bool:
+        """Insert a session row if missing (or replace if expired); return True if newly created."""
+        now = now if now is not None else time.time()
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT last_seen_at, expires_at FROM sessions WHERE id = ?",
+                    (session_id,),
+                ).fetchone()
+                if row is not None:
+                    if float(row["expires_at"]) > now:
+                        if now - float(row["last_seen_at"]) >= 60.0:
+                            conn.execute(
+                                "UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE id = ?",
+                                (now, now + ttl_s, session_id),
+                            )
+                        conn.execute("COMMIT")
+                        return False
+                    # Expired row still present before cleanup: purge its data before recreating
+                    conn.execute(
+                        "DELETE FROM thread_messages WHERE thread_id IN (SELECT id FROM threads WHERE session_id = ?)",
+                        (session_id,),
+                    )
+                    conn.execute("DELETE FROM threads WHERE session_id = ?", (session_id,))
+                    conn.execute("DELETE FROM tasks WHERE session_id = ?", (session_id,))
+                    conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+
+                conn.execute(
+                    """
+                    INSERT INTO sessions (id, created_at, last_seen_at, expires_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (session_id, now, now, now + ttl_s),
+                )
+                conn.execute("COMMIT")
+                return True
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def touch_session(self, session_id: str, now: float | None = None, ttl_s: float = 7 * 86400) -> None:
+        """Extend sliding expiry at most once per minute for an existing active session."""
+        now = now if now is not None else time.time()
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT last_seen_at, expires_at FROM sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            if not row:
+                return
+            if float(row["expires_at"]) <= now:
+                return
+            if now - float(row["last_seen_at"]) >= 60.0:
+                conn.execute(
+                    "UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE id = ?",
+                    (now, now + ttl_s, session_id),
+                )
+
+    def delete_session(self, session_id: str) -> None:
+        """Delete a session and all of its threads, messages, and tasks in one transaction."""
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "DELETE FROM thread_messages WHERE thread_id IN (SELECT id FROM threads WHERE session_id = ?)",
+                    (session_id,),
+                )
+                conn.execute("DELETE FROM threads WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM tasks WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def cleanup_expired_sessions(self, now: float | None = None) -> int:
+        """Delete expired sessions and legacy unowned rows in a single transaction."""
+        now = now if now is not None else time.time()
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                expired_rows = conn.execute(
+                    "SELECT id FROM sessions WHERE expires_at <= ?",
+                    (now,),
+                ).fetchall()
+                expired_ids = [r["id"] for r in expired_rows]
+
+                if expired_ids:
+                    placeholders = ",".join("?" for _ in expired_ids)
+                    conn.execute(
+                        f"DELETE FROM thread_messages WHERE thread_id IN (SELECT id FROM threads WHERE session_id IN ({placeholders}))",
+                        expired_ids,
+                    )
+                    conn.execute(
+                        f"DELETE FROM threads WHERE session_id IN ({placeholders})",
+                        expired_ids,
+                    )
+                    conn.execute(
+                        f"DELETE FROM tasks WHERE session_id IN ({placeholders})",
+                        expired_ids,
+                    )
+                    conn.execute(
+                        f"DELETE FROM sessions WHERE id IN ({placeholders})",
+                        expired_ids,
+                    )
+
+                # Purge legacy pre-session rows (session_id IS NULL)
+                conn.execute(
+                    "DELETE FROM thread_messages WHERE thread_id IN (SELECT id FROM threads WHERE session_id IS NULL)"
+                )
+                conn.execute("DELETE FROM threads WHERE session_id IS NULL")
+                conn.execute("DELETE FROM tasks WHERE session_id IS NULL")
+
+                conn.execute("COMMIT")
+                return len(expired_ids)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise

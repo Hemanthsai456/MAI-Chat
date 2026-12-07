@@ -10,3 +10,7 @@ services:
         value: 0.0.0.0
       - key: PORT
         value: 8000
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: TRUSTED_PROXY_COUNT
+        value: "1"

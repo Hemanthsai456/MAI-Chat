@@ -77,7 +77,17 @@ Cache-Control: no-store
 
 ---
 
-## 7. Implementation Limitations & Defense Boundaries
+## 7. Anonymous Sessions, Proxy IP & CSRF Protection
+
+- **Signed Anonymous Session Cookie (`mai_session`):** Each browser receives a 128-bit random session ID signed with HMAC-SHA256 (`SESSION_SECRET`). Flags: `HttpOnly`, `SameSite=Lax`, `Path=/`, `Max-Age=SESSION_TTL_DAYS*86400`, and `Secure` on HTTPS requests. Cookies are issued lazily on `/api/*` requests and persisted to SQLite only on the session's first write.
+- **Per-Session Isolation:** All thread and task queries filter by `session_id`. Accessing another session's thread or task ID returns HTTP `404` with the same JSON body as an unknown ID so resource existence is not leaked.
+- **Bearer-Token Limitation:** `mai_session` is an anonymous bearer token—anyone possessing the cookie value has access to that session's history until it expires or is deleted via `DELETE /api/session`. Calling `DELETE /api/session` also resets the per-session hourly crawl counter for that browser; the per-IP session-creation cap (`MAX_NEW_SESSIONS_PER_IP_PER_HOUR`) and per-IP rate-limit backstop contain abuse.
+- **Proxy-Aware Client IP (`TRUSTED_PROXY_COUNT`):** When `TRUSTED_PROXY_COUNT > 0`, the client IP is taken from `X-Forwarded-For` counting from the right (ignoring client-supplied leftmost entries), and `X-Forwarded-Proto` is used for HTTPS detection.
+- **CSRF Origin Check:** State-changing `/api/` requests (`POST`, `PUT`, `PATCH`, `DELETE`) with an `Origin` header must match the `Host` header (or `ALLOWED_ORIGINS`). Requests without `Origin` (e.g., `curl`) are allowed.
+
+---
+
+## 8. Implementation Limitations & Defense Boundaries
 
 Honest architectural disclosure of security boundaries:
 - **Subprocess Isolation vs. OS Sandboxing:** MAI-Chat enforces strict subprocess isolation (`shell=False`, argument list passing, restricted environment allowlist, working directory isolation in temporary folders). It does **not** claim to provide an OS-level hypervisor or container sandbox (e.g. Docker, gVisor, seccomp-bpf, Windows AppContainer).
