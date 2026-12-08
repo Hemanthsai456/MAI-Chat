@@ -61,6 +61,26 @@ CHILD_ENV_ALLOWLIST = (
     "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE",
 )
 
+# Explicit allowlist of crawler configuration env vars forwarded to site-crawler.
+# No other MAI_* or secret variables are ever forwarded.
+ALLOWED_CRAWL_ENV_VARS = (
+    "MAI_CRAWL_MAX_TOTAL_PAGES",
+    "MAI_CRAWL_MAX_PRIMARY_PAGES",
+    "MAI_CRAWL_MAX_EXTERNAL_HOSTS",
+    "MAI_CRAWL_MAX_PAGES_PER_EXTERNAL",
+    "MAI_CRAWL_MIN_HOST_DELAY_S",
+    "MAI_CRAWL_MAX_CRAWL_DELAY_S",
+    "MAI_CRAWL_MAX_PAGE_TEXT_CHARS",
+    "MAI_CRAWL_MAX_PAGE_TEXT_BYTES",
+    "MAI_CRAWL_MAX_EMITTED_BYTES",
+    "MAI_CRAWL_MAX_URLS_PER_PATH",
+    "MAI_CRAWL_SITEMAP_MAX_BYTES",
+    "MAI_CRAWL_SITEMAP_MAX_DECOMPRESSED_BYTES",
+    "MAI_CRAWL_SITEMAP_MAX_URLS",
+    "MAI_CRAWL_SITEMAP_MAX_FETCHES",
+    "MAI_CRAWL_WALL_DEADLINE_S",
+)
+
 # Backward-compatibility alias
 APPROVED_TOOLS = _REGISTRY
 
@@ -294,9 +314,10 @@ def run_approved_tool(
     for key in CHILD_ENV_ALLOWLIST:
         if key in os.environ:
             env[key] = os.environ[key]
-    for key, val in os.environ.items():
-        if key.startswith("MAI_CRAWL_"):
-            env[key] = val
+    if name == "site-crawler":
+        for key in ALLOWED_CRAWL_ENV_VARS:
+            if key in os.environ:
+                env[key] = os.environ[key]
     env["HOME"] = workdir
     env["TMPDIR"] = workdir
     env["TEMP"] = workdir

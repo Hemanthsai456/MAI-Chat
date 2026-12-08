@@ -138,6 +138,7 @@ def crawler_args(intent: Intent) -> list[str]:
     """Build approved arguments for site-crawler tool from validated intent."""
     max_depth = intent.plan.max_depth if intent.plan else 2
     follow_ext = getattr(intent.plan, "follow_external", True) if intent.plan else True
+    explicit_mp = getattr(intent.plan, "explicit_max_pages", False) if intent.plan else False
     args = [
         f"--url={intent.url}",
         f"--max-pages={intent.max_pages}",
@@ -147,6 +148,7 @@ def crawler_args(intent: Intent) -> list[str]:
         "--stream-ndjson=true",
         "--max-output-bytes=2500000",
         f"--follow-external={'true' if follow_ext else 'false'}",
+        f"--explicit-max-pages={'true' if explicit_mp else 'false'}",
     ]
     if intent.plan and intent.plan.extraction_fields:
         args.append(f"--extract-schema={','.join(intent.plan.extraction_fields)}")

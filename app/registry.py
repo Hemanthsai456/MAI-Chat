@@ -188,6 +188,7 @@ register_tool(
             "--stream-ndjson": ArgumentSpec(flag="--stream-ndjson", allowed_values=("true", "false"), default="false"),
             "--max-output-bytes": ArgumentSpec(flag="--max-output-bytes", arg_type=int, min_value=100_000, max_value=5_000_000, default=2_500_000),
             "--follow-external": ArgumentSpec(flag="--follow-external", allowed_values=("true", "false"), default="true"),
+            "--explicit-max-pages": ArgumentSpec(flag="--explicit-max-pages", allowed_values=("true", "false"), default="false"),
         },
     )
 )

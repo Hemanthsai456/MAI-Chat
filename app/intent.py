@@ -26,10 +26,19 @@ log = logging.getLogger("buildsprint.intent")
 
 TASK_CRAWL = "website_crawl"
 TASK_FOLLOWUP = "thread_followup"
-DEFAULT_PAGES = 5
-MAX_PAGES = 10
+DEFAULT_PAGES = 25
+MAX_PAGES = 25
 MAX_DEPTH = 3
 CRAWL_KEYWORDS = ("crawl", "summar", "extract", "scrape", "browse", "json", "website", "site", "page")
+_NO_EXTERNAL_PHRASES = (
+    "only this site",
+    "stay on this site",
+    "this site only",
+    "no external",
+    "don't follow external",
+    "do not follow external",
+    "without external",
+)
 
 _URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 _DOMAIN_RE = re.compile(
@@ -57,6 +66,8 @@ class TaskPlan:
     confirmation_needed: bool = False
     execution_steps: tuple[str, ...] = ()
     source: str = "rules"  # 'rules' or 'llm'
+    follow_external: bool = True
+    explicit_max_pages: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -70,6 +81,8 @@ class TaskPlan:
             "confirmation_needed": self.confirmation_needed,
             "execution_steps": list(self.execution_steps),
             "source": self.source,
+            "follow_external": self.follow_external,
+            "explicit_max_pages": self.explicit_max_pages,
         }
 
 
@@ -154,12 +167,18 @@ def _parse_with_rules(prompt: str) -> Intent:
         notes.append("No explicit task words found, so I'm assuming you want the site crawled and summarised.")
 
     max_pages = DEFAULT_PAGES
+    explicit_max_pages = False
     match = _PAGES_RE.search(lowered)
     if match:
+        explicit_max_pages = True
         requested = int(match.group(1))
         max_pages = min(max(requested, 1), MAX_PAGES)
         if requested != max_pages:
             notes.append(f"Page limit set to {max_pages} (allowed range is 1 to {MAX_PAGES}).")
+
+    follow_external = not any(phrase in lowered for phrase in _NO_EXTERNAL_PHRASES)
+    if not follow_external:
+        notes.append("External links will not be followed (primary site only).")
 
     max_depth = 2
     depth_match = _DEPTH_RE.search(lowered)
@@ -187,6 +206,8 @@ def _parse_with_rules(prompt: str) -> Intent:
             "Synthesize verified summary and format execution report",
         ),
         source="rules",
+        follow_external=follow_external,
+        explicit_max_pages=explicit_max_pages,
     )
 
     return Intent(task_type=TASK_CRAWL, url=url, max_pages=max_pages, notes=tuple(notes), plan=plan)

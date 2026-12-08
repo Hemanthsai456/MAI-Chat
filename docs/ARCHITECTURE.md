@@ -104,15 +104,17 @@ MAI-Chat solves these issues through a strictly bounded, isolated, and internall
 
 ### 2.4 Persistent Storage & Versioned Migrations (`app/database.py`)
 - **SQLite Engine:** Persistent SQLite database configured with Write-Ahead Logging (`WAL`) and synchronous normal for high throughput and durability.
-- **Versioned Migrations:** Real migration framework using a `schema_versions` table and versioned migration functions (`v1`: base schema; `v2`: `stages_json` column).
+- **Versioned Migrations:** Real migration framework using a `schema_versions` table and versioned migration functions (`v1`: base schema; `v2`: `stages_json` column; `v3`: threads & messages; `v4`: anonymous sessions; `v5`: `crawl_pages` full-text table with `UNIQUE(task_id, final_url)` and explicit cascade/orphan deletes).
 - **Honest Restart Recovery:** On startup, `recover_interrupted_tasks()` scans for tasks left in `queued` or `running` state and updates them to `failed` with an explicit reason ("Server restarted while task was in progress; marked as interrupted.").
 
 ### 2.5 Security-Focused Crawler CLI (`tools/site_crawler.py`)
 - **Minimal Runtime Dependencies:** Uses `fastapi` and `uvicorn` for the HTTP layer and `certifi` for TLS root certificates (pinned in `requirements.txt`), with Python standard library modules for execution, persistence, and crawling.
 - **IP-Pinned Connection Layer:** Single DNS resolution per attempt; connects directly to validated IP addresses; verifies connected peer with `sock.getpeername()`; preserves TLS SNI, Host headers, and certificate verification; rejects mixed public/private DNS answers; explicitly disables ambient proxy bypass.
 - **Anti-SSRF Redirect Interceptor:** Custom `AntiSsrflRedirectHandler` validates every HTTP 301/302/307/308 redirect target IP, port (80/443 only), and host before the connection is established.
-- **RFC 9309-Compliant Robots.txt Handling:** 2xx parses rules; 404/410 allows crawling; 401/403 disallows crawling; 5xx, network failures, and blocked redirects strictly disallow crawling (never fails open).
-- **Comprehensive Content Extraction:** Extracts page title, meta description, meta keywords, canonical tags, all headings H1–H6, word counts, and separates internal vs. external links.
+- **Streaming NDJSON Crawl Flow & Caps:** `site_crawler.py` streams compact NDJSON (`schema_version: 1`) per page (up to `MAI_CRAWL_MAX_PAGE_TEXT_CHARS=60000` / `MAI_CRAWL_MAX_PAGE_TEXT_BYTES=120000`, cumulative emitted budget `MAI_CRAWL_MAX_EMITTED_BYTES=2500000`, internal wall deadline `MAI_CRAWL_WALL_DEADLINE_S=100`s with 60% reserved for primary pages) and `TaskManager` ingests each page into `crawl_pages` incrementally under per-thread (`2 MB`) and per-session (`5 MB`) UTF-8 byte caps. If stopped early after ≥1 page, the task completes as `"succeeded"` with `partial: true` and `partial_reason`.
+- **Site Scope & Sitemaps:** Primary site (`www.`/apex + same effective port) up to 15 pages (prioritized via safe `expat` sitemap discovery) and up to 5 external hosts (discovered only from primary pages, up to 3 pages each, 25 total; explicit prompt page counts cap total pages with primary priority).
+- **RFC 9309-Compliant Robots.txt Handling:** Per-host cached rules (`2xx` parse, `404/410` allow, `401/403/5xx`/network fail disallow), `Crawl-delay` cap (`5s`), `1s` per-host politeness, `nofollow` honoured, `noindex` stored with `noindex=true`.
+- **Comprehensive Content Extraction:** Extracts normalized plain text, `h1`–`h6` with offsets, `lang`, `js_suspected`, `content_hash` dedupe, `document_links`, and backward-compatible `excerpt` (`800` chars).
 - **Structured Schema Extractor:** Evaluates pages against user-requested fields, using honest null representations (`null` / `(not found on page)`) rather than fabricating data.
 
 ### 2.6 Evidence-Grounded Website Intelligence (`app/intelligence.py`)

@@ -326,6 +326,7 @@ def _payload(
                 "word_count": p["word_count"],
                 "excerpt": p["excerpt"],
                 "canonical_url": p.get("canonical_url", p["url"]),
+                "host": p.get("host", ""),
                 "origin": p.get("origin", "primary"),
                 "internal_links_count": len(p.get("internal_links", [])),
                 "external_links_count": len(p.get("external_links", [])),
@@ -364,7 +365,16 @@ def _summary_text(
 ) -> str:
     words = sum(p["word_count"] for p in pages)
     first = pages[0]
-    lines = [f"Read {len(pages)} page(s) on {host} (about {words} words)."]
+    primary_count = sum(1 for p in pages if p.get("origin", "primary") == "primary")
+    external_count = len(pages) - primary_count
+    if external_count > 0:
+        ext_hosts = len({p.get("host", "") for p in pages if p.get("origin") == "external" and p.get("host")})
+        lines = [
+            f"Read {len(pages)} page(s) across {1 + ext_hosts} host(s) "
+            f"({primary_count} on {host}, {external_count} on {ext_hosts} external host(s); about {words} words)."
+        ]
+    else:
+        lines = [f"Read {len(pages)} page(s) on {host} (about {words} words)."]
     if first["title"]:
         lines.append(f'First page title: "{first["title"]}".')
     description = next((p["meta_description"] for p in pages if p["meta_description"]), "")

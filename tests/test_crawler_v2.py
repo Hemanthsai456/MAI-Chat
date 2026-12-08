@@ -363,3 +363,239 @@ class IncrementalIngestionAndDeleteTests(unittest.TestCase):
                 self.assertEqual(cnt, 0)
         finally:
             mgr.shutdown()
+
+
+class RobotsSitemapsAndScopeTests(unittest.TestCase):
+    def test_robots_rfc9309_longest_match_wildcards_and_crawl_delay(self) -> None:
+        rules = site_crawler.RobotsRules(max_crawl_delay_s=5.0)
+        rules.parse([
+            "User-agent: *",
+            "Disallow: /private",
+            "Crawl-delay: 2",
+            "User-agent: MAI-Chat-Crawler",
+            "Disallow: /admin/",
+            "Allow: /admin/public$",
+            "Disallow: /*.json$",
+            "Crawl-delay: 10",
+            "Sitemap: https://example.com/sitemap.xml",
+        ])
+        self.assertEqual(rules.crawl_delay, 5.0)  # capped at max_crawl_delay_s
+        self.assertEqual(rules.sitemaps, ["https://example.com/sitemap.xml"])
+        self.assertTrue(rules.can_fetch(site_crawler.USER_AGENT, "https://example.com/private"))  # specific group wins
+        self.assertFalse(rules.can_fetch(site_crawler.USER_AGENT, "https://example.com/admin/secret"))
+        self.assertTrue(rules.can_fetch(site_crawler.USER_AGENT, "https://example.com/admin/public"))
+        self.assertFalse(rules.can_fetch(site_crawler.USER_AGENT, "https://example.com/admin/public/more"))
+        self.assertFalse(rules.can_fetch(site_crawler.USER_AGENT, "https://example.com/data.json"))
+
+    def test_sitemap_xml_security_billion_laughs_xxe_and_gzip_bomb(self) -> None:
+        billion_laughs = b"""<?xml version="1.0"?>
+        <!DOCTYPE lolz [
+          <!ENTITY lol "lol">
+          <!ENTITY lol2 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">
+        ]>
+        <urlset><url><loc>https://example.com/&lol2;</loc></url></urlset>"""
+        with self.assertRaises(site_crawler.SecurityError):
+            site_crawler.parse_sitemap_xml(billion_laughs, 100)
+
+        xxe = b"""<?xml version="1.0"?>
+        <!DOCTYPE foo [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>
+        <urlset><url><loc>https://example.com/&xxe;</loc></url></urlset>"""
+        with self.assertRaises(site_crawler.SecurityError):
+            site_crawler.parse_sitemap_xml(xxe, 100)
+
+        # Gzip bomb (> max_decomp)
+        bomb = gzip.compress(b"<urlset>" + (b" " * 200_000) + b"</urlset>")
+        with self.assertRaises(ValueError):
+            site_crawler._decompress_sitemap_if_gzip(bomb, "https://example.com/sm.xml.gz", "", "", max_decomp=10_000)
+
+    def test_sitemap_index_and_gzip_discovery(self) -> None:
+        child_xml = gzip.compress(b"<urlset><url><loc>/from-sitemap</loc></url></urlset>")
+        routes: dict[str, tuple[int, dict[str, str], bytes]] = {}
+        srv, base = _start_fixture_server(routes)
+        try:
+            routes["/robots.txt"] = (200, {"Content-Type": "text/plain"}, f"User-agent: *\nAllow: /\nSitemap: {base}/index.xml\n".encode())
+            routes["/index.xml"] = (200, {"Content-Type": "application/xml"}, f"<sitemapindex><sitemap><loc>{base}/child.xml.gz</loc></sitemap></sitemapindex>".encode())
+            routes["/child.xml.gz"] = (200, {"Content-Type": "application/gzip"}, child_xml)
+            routes["/"] = (200, {"Content-Type": "text/html"}, b"<html><body><h1>Home</h1></body></html>")
+            routes["/from-sitemap"] = (200, {"Content-Type": "text/html"}, b"<html><body><h1>From Sitemap</h1></body></html>")
+
+            with mock.patch.dict(os.environ, {"BUILDSPRINT_ALLOW_PRIVATE_TARGETS": "1", "MAI_CRAWL_MIN_HOST_DELAY_S": "0.0"}):
+                outcome = site_crawler.crawl(base + "/", max_pages=5, max_depth=2, timeout=5.0, delay=0.0)
+            urls = [p["final_url"] for p in outcome["pages"]]
+            self.assertIn(base + "/from-sitemap", urls)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_site_identity_intent_limits_and_skip_lists(self) -> None:
+        from app.intent import parse_intent
+
+        self.assertTrue(site_crawler.is_same_site("example.com", 443, "www.example.com", 443))
+        self.assertFalse(site_crawler.is_same_site("example.com", 443, "docs.example.com", 443))
+        self.assertFalse(site_crawler.is_same_site("127.0.0.1", 8001, "127.0.0.1", 8002))
+
+        i_default = parse_intent("Crawl https://example.com")
+        self.assertEqual(i_default.max_pages, 25)
+        self.assertIsNotNone(i_default.plan)
+        assert i_default.plan is not None
+        self.assertTrue(i_default.plan.follow_external)
+        self.assertFalse(i_default.plan.explicit_max_pages)
+
+        i_two = parse_intent("Crawl https://example.com up to 2 pages")
+        self.assertEqual(i_two.max_pages, 2)
+        assert i_two.plan is not None
+        self.assertTrue(i_two.plan.explicit_max_pages)
+
+        i_five = parse_intent("Crawl https://example.com up to 5 pages only this site")
+        self.assertEqual(i_five.max_pages, 5)
+        assert i_five.plan is not None
+        self.assertFalse(i_five.plan.follow_external)
+
+        # Skip lists and tracking param normalization
+        norm, reason = site_crawler.normalize_url_for_crawl("https://example.com/", "https://example.com/page?utm_source=x&b=2&a=1&fbclid=9#frag")
+        self.assertIsNone(reason)
+        self.assertEqual(norm, "https://example.com/page?a=1&b=2")
+        self.assertEqual(site_crawler.normalize_url_for_crawl("https://example.com/", "https://facebook.com/foo"), (None, "scope"))
+        self.assertEqual(site_crawler.normalize_url_for_crawl("https://example.com/", "https://example.com/login"), (None, "scope"))
+        self.assertEqual(site_crawler.normalize_url_for_crawl("https://example.com/", "mailto:x@y.com"), (None, "scope"))
+
+    def test_multi_host_external_crawling_caps_and_off_switch(self) -> None:
+        ext1_routes = {
+            "/robots.txt": (404, {"Content-Type": "text/plain"}, b""),
+            "/": (200, {"Content-Type": "text/html"}, b"<html><body><h1>Ext1</h1><a href='/e1a'>e1a</a><a href='/e1b'>e1b</a><a href='/e1c'>e1c</a></body></html>"),
+            "/e1a": (200, {"Content-Type": "text/html"}, b"<html><body><p>e1a</p></body></html>"),
+            "/e1b": (200, {"Content-Type": "text/html"}, b"<html><body><p>e1b</p></body></html>"),
+            "/e1c": (200, {"Content-Type": "text/html"}, b"<html><body><p>e1c</p></body></html>"),
+        }
+        ext2_routes = {
+            "/robots.txt": (404, {"Content-Type": "text/plain"}, b""),
+            "/": (200, {"Content-Type": "text/html"}, b"<html><body><h1>Ext2</h1></body></html>"),
+        }
+        ext3_routes = {
+            "/robots.txt": (404, {"Content-Type": "text/plain"}, b""),
+            "/": (200, {"Content-Type": "text/html"}, b"<html><body><h1>Ext3</h1></body></html>"),
+        }
+        srv1, base1 = _start_fixture_server(ext1_routes)
+        srv2, base2 = _start_fixture_server(ext2_routes)
+        srv3, base3 = _start_fixture_server(ext3_routes)
+        # Ext1 links to Ext2 (should NOT be followed from an external page!)
+        ext1_routes["/"] = (
+            200,
+            {"Content-Type": "text/html"},
+            f"<html><body><h1>Ext1</h1><a href='/e1a'>e1a</a><a href='/e1b'>e1b</a><a href='/e1c'>e1c</a><a href='{base2}/from-ext'>ext2</a></body></html>".encode(),
+        )
+        primary_routes = {
+            "/robots.txt": (404, {"Content-Type": "text/plain"}, b""),
+            "/": (
+                200,
+                {"Content-Type": "text/html"},
+                f"<html><body><h1>Primary</h1><a href='/p2'>p2</a><a href='{base1}/'>ext1</a><a href='{base2}/'>ext2</a><a href='{base3}/'>ext3</a></body></html>".encode(),
+            ),
+            "/p2": (200, {"Content-Type": "text/html"}, b"<html><body><p>Primary 2</p></body></html>"),
+        }
+        srv_p, base_p = _start_fixture_server(primary_routes)
+        try:
+            with mock.patch.dict(os.environ, {"BUILDSPRINT_ALLOW_PRIVATE_TARGETS": "1", "MAI_CRAWL_MIN_HOST_DELAY_S": "0.0"}):
+                outcome = site_crawler.crawl(base_p + "/", max_pages=25, max_depth=2, timeout=5.0, delay=0.0)
+            origins = [(p["final_url"], p["origin"]) for p in outcome["pages"]]
+            primary_urls = [u for u, o in origins if o == "primary"]
+            ext_urls = [u for u, o in origins if o == "external"]
+            self.assertEqual(len(primary_urls), 2)
+            # ext1 has 4 pages on same host, capped at 3; ext2 has 1; ext3 has 1 -> 5 external pages
+            self.assertEqual(len([u for u in ext_urls if u.startswith(base1)]), 3)
+            self.assertIn(base2 + "/", ext_urls)
+            self.assertIn(base3 + "/", ext_urls)
+            self.assertNotIn(base2 + "/from-ext", ext_urls)
+
+            # Server-side off switch: MAI_CRAWL_MAX_EXTERNAL_HOSTS=0
+            with mock.patch.dict(
+                os.environ,
+                {"BUILDSPRINT_ALLOW_PRIVATE_TARGETS": "1", "MAI_CRAWL_MIN_HOST_DELAY_S": "0.0", "MAI_CRAWL_MAX_EXTERNAL_HOSTS": "0"},
+            ):
+                outcome_off = site_crawler.crawl(base_p + "/", max_pages=25, max_depth=2, timeout=5.0, delay=0.0)
+            self.assertTrue(all(p["origin"] == "primary" for p in outcome_off["pages"]))
+            self.assertGreaterEqual(outcome_off["skipped_counts"]["scope"], 3)
+        finally:
+            srv_p.shutdown()
+            srv_p.server_close()
+            srv1.shutdown()
+            srv1.server_close()
+            srv2.shutdown()
+            srv2.server_close()
+            srv3.shutdown()
+            srv3.server_close()
+
+    def test_env_allowlist_for_child_and_invalid_env_fallback(self) -> None:
+        script_path = Path(tempfile.gettempdir()) / f"env_probe_{uuid.uuid4().hex}.py"
+        script_path.write_text("import json, os, sys; print(json.dumps(dict(os.environ)))", encoding="utf-8")
+        from app.registry import _REGISTRY, ApprovedTool, ArgumentSpec
+
+        _REGISTRY["site-crawler-probe"] = ApprovedTool(
+            "site-crawler-probe",
+            script_path,
+            "probe",
+            10.0,
+            argument_specs={"--url": ArgumentSpec(flag="--url", required=True)},
+        )
+        try:
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "MAI_CRAWL_MAX_PRIMARY_PAGES": "12",
+                    "MAI_CRAWL_SECRET": "must-not-leak",
+                    "MAI_OTHER_SECRET": "must-not-leak",
+                    "SESSION_SECRET": "must-not-leak",
+                },
+            ):
+                # Only site-crawler gets ALLOWED_CRAWL_ENV_VARS; test with site-crawler validation via mock
+                with mock.patch("app.runner.get_tool", return_value=_REGISTRY["site-crawler-probe"]):
+                    res = run_approved_tool("site-crawler", ["--url=https://example.com"], timeout_s=5.0)
+                child_env = json.loads(res.stdout)
+                self.assertEqual(child_env.get("MAI_CRAWL_MAX_PRIMARY_PAGES"), "12")
+                self.assertNotIn("MAI_CRAWL_SECRET", child_env)
+                self.assertNotIn("MAI_OTHER_SECRET", child_env)
+                self.assertNotIn("SESSION_SECRET", child_env)
+        finally:
+            _REGISTRY.pop("site-crawler-probe", None)
+            script_path.unlink(missing_ok=True)
+
+        # Invalid env var falls back to default and logs warning
+        with mock.patch.dict(os.environ, {"MAI_CRAWL_MAX_TOTAL_PAGES": "not-a-number"}):
+            site_crawler._WARNED_ENV.discard("MAI_CRAWL_MAX_TOTAL_PAGES")
+            val = site_crawler._env_int("MAI_CRAWL_MAX_TOTAL_PAGES", 25, 1, 100)
+            self.assertEqual(val, 25)
+
+    def test_ssrf_external_links_and_mixed_dns_rebinding_rejected(self) -> None:
+        # Without BUILDSPRINT_ALLOW_PRIVATE_TARGETS, external links to loopback, metadata, private IP,
+        # and mixed public+private DNS answers must be rejected and counted in skipped_counts["scope"].
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            if host == "public.example":
+                return [(2, 1, 6, "", ("93.184.216.34", port))]
+            if host == "rebind.example":
+                return [(2, 1, 6, "", ("93.184.216.34", port)), (2, 1, 6, "", ("10.0.0.5", port))]
+            raise OSError("nxdomain")
+
+        html = (
+            "<html><body><h1>Primary</h1>"
+            "<a href='http://127.0.0.1/'>loopback</a>"
+            "<a href='http://localhost/'>localhost</a>"
+            "<a href='http://169.254.169.254/latest/meta-data/'>meta</a>"
+            "<a href='http://10.0.0.1/'>priv</a>"
+            "<a href='http://rebind.example/'>rebind</a>"
+            "</body></html>"
+        ).encode("utf-8")
+
+        def fake_fetch(url, host, timeout, same_host_only=True, max_bytes=1500000, allowed_port=None):
+            if url.endswith("/robots.txt"):
+                return {"final_url": url, "status_code": 200, "content_type": "text/plain", "charset": "utf-8", "x_robots_tag": "", "body": b"User-agent: *\nAllow: /\n", "raw_bytes": 24, "truncated": False}
+            if host == "public.example":
+                return {"final_url": url, "status_code": 200, "content_type": "text/html", "charset": "utf-8", "x_robots_tag": "", "body": html, "raw_bytes": len(html), "truncated": False}
+            raise AssertionError(f"Should never fetch disallowed/SSRF host: {url}")
+
+        with mock.patch.dict(os.environ, {"BUILDSPRINT_ALLOW_PRIVATE_TARGETS": "0", "MAI_CRAWL_MIN_HOST_DELAY_S": "0.0", "MAI_CRAWL_SITEMAP_MAX_FETCHES": "0"}):
+            with mock.patch("tools.site_crawler.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+                with mock.patch("tools.site_crawler.fetch", side_effect=fake_fetch):
+                    outcome = site_crawler.crawl("https://public.example/", max_pages=10, max_depth=2, timeout=5.0, delay=0.0)
+        self.assertEqual(outcome["pages_fetched"], 1)
+        self.assertGreaterEqual(outcome["skipped_counts"]["scope"], 5)
+

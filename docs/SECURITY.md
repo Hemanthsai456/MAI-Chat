@@ -41,18 +41,20 @@ Every network request — including start URLs, discovered HTML links (`next_url
 - **Allowed Schemes:** `http` and `https` only.
 - **Allowed Ports:** Standard ports `80` and `443` only (unless explicit test mode is active on loopback).
 - **No Embedded Credentials:** URLs containing `user:pass@host` are strictly rejected.
-- **Same-Host Boundary:** Crawlers cannot escape to different hostnames on redirect or HTML link extraction.
+- **Site Identity & Scope Policy:** Two hosts are treated as the same primary site if and only if their hostnames match after stripping at most one leading `www.` and their effective port matches (subdomains such as `docs.example.com` count as external hosts). By default, up to `MAI_CRAWL_MAX_PRIMARY_PAGES` (15) primary-site pages and up to `MAI_CRAWL_MAX_EXTERNAL_HOSTS` (5) external hosts (discovered only from primary-site links, up to `MAI_CRAWL_MAX_PAGES_PER_EXTERNAL=3` pages each, `MAI_CRAWL_MAX_TOTAL_PAGES=25` total) may be crawled. An explicit page count in the prompt caps the total pages fetched (with primary-site pages prioritized). Every external host and every cross-host redirect passes the same SSRF and IP-pinning validation.
+- **Server-Side External-Crawl Off Switch:** Setting `MAI_CRAWL_MAX_EXTERNAL_HOSTS=0` completely disables external-host crawling without code changes (users can also opt out per prompt with phrases like `"only this site"`).
 
 ---
 
-## 4. RFC 9309-Compliant Robots.txt Policy
+## 4. RFC 9309-Compliant Robots.txt, Politeness & Sitemaps
 
-Robots.txt evaluation adheres strictly to the RFC 9309 specification:
-- **2xx Success:** Rules are parsed and obeyed using standard user-agent matching.
-- **404 / 410 Unavailable:** Crawling is allowed (permitted unavailable policy).
-- **401 / 403 Access Denied:** Crawling is disallowed.
-- **5xx Server Errors & Network Failures:** Crawling is assumed to be completely disallowed (never fails open).
-- **Blocked Redirects:** Redirects that violate security policies or exit allowed domains cause robots.txt to disallow crawling.
+Robots.txt evaluation adheres to RFC 9309 per host (cached for the crawl, max 512 KB, 5 s timeout):
+- **2xx Success:** Rules are parsed and obeyed using longest-match `Allow`/`Disallow` (`*` and `$`), user-agent matching (`MAI-Chat-Crawler/2.2`, then `*`), and `Crawl-delay` (capped at `MAI_CRAWL_MAX_CRAWL_DELAY_S=5.0` s) plus a minimum `MAI_CRAWL_MIN_HOST_DELAY_S=1.0` s per-host delay.
+- **404 / 410 / Other 4xx:** Crawling is allowed (except `401`/`403` which disallow).
+- **5xx Server Errors & Network Failures:** Crawling is assumed to be disallowed for that host (never fails open).
+- **Meta Robots & `X-Robots-Tag`:** `nofollow` prevents following outbound links on that page; `noindex` pages are stored with `noindex=true` because the user explicitly requested reading that site.
+- **Safe Sitemap XML Parsing:** Sitemaps (plain XML, 1-level `<sitemapindex>`, and bounded `.xml.gz`) are parsed with `xml.parsers.expat` with `EntityDeclHandler`, `UnparsedEntityDeclHandler`, `ExternalEntityRefHandler`, and `NotationDeclHandler` all rejecting DTD/entity declarations to block billion-laughs and XXE attacks.
+- **Untrusted Stored Content & Honest Limits:** Stored `crawl_pages.text`, titles, and headings are plain text only (never HTML) and remain **untrusted external input** that must never be treated as instructions by downstream QA/LLM prompts. The crawler does not execute JavaScript, `robots.txt` is voluntary/cooperative, and we cannot guarantee we never fetch a page a site owner dislikes.
 
 ---
 

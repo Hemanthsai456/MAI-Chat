@@ -246,7 +246,25 @@ Detailed threat models and defense-in-depth controls are documented in [docs/SEC
 | `MAX_CRAWLS_PER_SESSION_PER_HOUR` | `10` | Maximum crawls per session per hour. |
 | `MAX_NEW_SESSIONS_PER_IP_PER_HOUR` | `30` | Maximum new persisted sessions created per IP per hour. |
 | `ALLOWED_ORIGINS` | *unset* | Optional comma-separated allowed `Origin` values for CSRF checks. |
-| `MAI_TASK_TIMEOUT_S` | `90` | Hard wall-clock timeout per tool subprocess in seconds. |
+| `MAI_TASK_TIMEOUT_S` | `90` | Fallback wall-clock timeout per tool subprocess in seconds. |
+| `MAI_CRAWL_TIMEOUT_S` | `120` | Wall-clock timeout for `site-crawler` subprocess in seconds (`10..300`). |
+| `MAI_CRAWL_WALL_DEADLINE_S` | `100` | Internal crawler wall-clock deadline in seconds (`10..280`). |
+| `MAI_CRAWL_MAX_TOTAL_PAGES` | `25` | Default total page cap across primary and external hosts (`1..100`). |
+| `MAI_CRAWL_MAX_PRIMARY_PAGES` | `15` | Primary-site page cap (`1..50`). |
+| `MAI_CRAWL_MAX_EXTERNAL_HOSTS` | `5` | Max external hosts discovered from primary pages (`0..20`; `0` disables external crawling). |
+| `MAI_CRAWL_MAX_PAGES_PER_EXTERNAL` | `3` | Max pages crawled per external host (`1..10`). |
+| `MAI_CRAWL_MIN_HOST_DELAY_S` | `1.0` | Minimum per-host politeness delay in seconds (`0..5`). |
+| `MAI_CRAWL_MAX_CRAWL_DELAY_S` | `5.0` | Maximum `Crawl-delay` honoured from `robots.txt` (`0..15`). |
+| `MAI_CRAWL_MAX_PAGE_TEXT_CHARS` | `60000` | Max extracted characters per page (`1000..200000`). |
+| `MAI_CRAWL_MAX_PAGE_TEXT_BYTES` | `120000` | Max extracted UTF-8 bytes per page (`2000..500000`). |
+| `MAI_CRAWL_MAX_EMITTED_BYTES` | `2500000` | Cumulative NDJSON stdout byte budget before clean partial stop (`100000..5000000`). |
+| `MAI_CRAWL_MAX_URLS_PER_PATH` | `5` | Max distinct query-string URLs crawled per path (`1..50`). |
+| `MAI_CRAWL_SITEMAP_MAX_BYTES` | `2000000` | Max compressed sitemap file size in bytes (`10000..10000000`). |
+| `MAI_CRAWL_SITEMAP_MAX_DECOMPRESSED_BYTES` | `5000000` | Max decompressed `.xml.gz` sitemap size in bytes (`10000..20000000`). |
+| `MAI_CRAWL_SITEMAP_MAX_URLS` | `500` | Max URLs read per sitemap (`10..5000`). |
+| `MAI_CRAWL_SITEMAP_MAX_FETCHES` | `5` | Max sitemap fetches per crawl (`0..20`). |
+| `MAI_SESSION_MAX_PAGE_TEXT_BYTES` | `5000000` | Per-session `crawl_pages` UTF-8 text storage cap (`100000..50000000`). |
+| `MAI_THREAD_MAX_PAGE_TEXT_BYTES` | `2000000` | Per-thread `crawl_pages` UTF-8 text storage cap (`100000..20000000`). |
 | `MAI_MAX_OUTPUT_BYTES` | `2000000` | Combined stdout+stderr byte cap before terminating the tool subprocess. |
 | `MAI_RLIMIT_CPU_S` | `60` | Linux `RLIMIT_CPU` seconds per tool subprocess. |
 | `MAI_RLIMIT_AS_MB` | `160` | Linux `RLIMIT_AS` virtual address space cap (MB) per tool subprocess. |

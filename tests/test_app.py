@@ -95,7 +95,7 @@ class IntentTests(unittest.TestCase):
         )
         self.assertEqual(intent.url, "https://example.com/")
         self.assertEqual(intent.task_type, "website_crawl")
-        self.assertEqual(intent.max_pages, 5)
+        self.assertEqual(intent.max_pages, 25)
 
     def test_bare_domain_and_page_limit(self):
         intent = parse_intent("Summarise example.com up to 3 pages.")
@@ -104,7 +104,7 @@ class IntentTests(unittest.TestCase):
 
     def test_page_limit_is_clamped_with_a_note(self):
         intent = parse_intent("Crawl https://example.com and read 50 pages")
-        self.assertEqual(intent.max_pages, 10)
+        self.assertEqual(intent.max_pages, 25)
         self.assertTrue(any("Page limit" in note for note in intent.notes))
 
     def test_missing_url_is_rejected(self):
