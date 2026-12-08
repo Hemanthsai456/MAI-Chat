@@ -15,6 +15,11 @@ class MetricsRegistry:
             "tasks_total": ("counter", "Total tasks finished by outcome."),
             "queue_rejections_total": ("counter", "Total task submissions rejected due to bounded queue capacity."),
             "thread_busy_rejections_total": ("counter", "Total requests rejected because the target thread was busy."),
+            "llm_calls_total": ("counter", "Total LLM provider calls by provider and outcome."),
+            "llm_fallbacks_total": ("counter", "Total LLM fallbacks to offline extractive answers by reason."),
+            "llm_cache_hits_total": ("counter", "Total answer cache hits."),
+            "llm_quota_blocks_total": ("counter", "Total LLM calls blocked by session or global quota by scope."),
+            "llm_tokens_total": ("counter", "Total LLM tokens consumed by provider."),
         }
 
     def inc(self, name: str, amount: int = 1, **labels: str) -> None:

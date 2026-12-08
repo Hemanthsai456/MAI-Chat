@@ -55,6 +55,10 @@ Robots.txt evaluation adheres to RFC 9309 per host (cached for the crawl, max 51
 - **Meta Robots & `X-Robots-Tag`:** `nofollow` prevents following outbound links on that page; `noindex` pages are stored with `noindex=true` because the user explicitly requested reading that site.
 - **Safe Sitemap XML Parsing:** Sitemaps (plain XML, 1-level `<sitemapindex>`, and bounded `.xml.gz`) are parsed with `xml.parsers.expat` with `EntityDeclHandler`, `UnparsedEntityDeclHandler`, `ExternalEntityRefHandler`, and `NotationDeclHandler` all rejecting DTD/entity declarations to block billion-laughs and XXE attacks.
 - **Untrusted Stored Content & Honest Limits:** Stored `crawl_pages.text`, titles, and headings are plain text only (never HTML) and remain **untrusted external input** that must never be treated as instructions by downstream QA/LLM prompts. The crawler does not execute JavaScript, `robots.txt` is voluntary/cooperative, and we cannot guarantee we never fetch a page a site owner dislikes.
+- **LLM Privacy, Prompt Injection & Key Hygiene (Phase 5A):**
+  - **What leaves the server:** When `LLM_ENABLED=1` (default) and provider keys are configured, the user's question, recent conversation turns, and selected retrieved page chunks are sent to the configured OpenAI-compatible providers (Groq / Gemini). Free-tier Gemini terms may allow the provider to use submitted data; set `LLM_ENABLED=0` (or omit API keys) to disable all external LLM calls.
+  - **Injection defences:** Retrieved chunks are placed inside `<source>` data blocks with delimiter/role-marker neutralization applied to the prompt copy only, and **no tools or function calling are exposed to the model in 5A**. These defences reduce prompt-injection risk but are **not a guarantee**.
+  - **Key hygiene:** Provider keys (`GROQ_API_KEY`/`GROQ_API`, `GEMINI_API_KEY`/`GEMINI_API`, `LLM_API_KEY`) are read only from environment variables and redacted by both env name and key shape (`gsk_*`, `AIza*`, `Bearer *`) in logs and error paths.
 
 ---
 

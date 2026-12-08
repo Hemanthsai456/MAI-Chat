@@ -1119,6 +1119,10 @@ class Database:
                 conn.execute("DELETE FROM tasks WHERE session_id IS NULL")
 
                 conn.execute("COMMIT")
+                if expired_ids:
+                    from .llm import purge_session_llm_state
+                    for sid in expired_ids:
+                        purge_session_llm_state(sid)
                 return len(expired_ids)
             except Exception:
                 conn.execute("ROLLBACK")

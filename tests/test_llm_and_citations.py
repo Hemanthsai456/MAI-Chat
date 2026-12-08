@@ -38,10 +38,17 @@ class _FakeOpenAIServer:
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 body = json.loads(raw.decode("utf-8", errors="replace"))
                 parent.calls.append({"path": self.path, "headers": dict(self.headers), "body": body})
-                status, resp_bytes = handler_fn(self.path, body, len(parent.calls))
+                res = handler_fn(self.path, body, len(parent.calls))
+                if len(res) == 3:
+                    status, resp_headers, resp_bytes = res
+                else:
+                    status, resp_bytes = res
+                    resp_headers = {}
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(resp_bytes)))
+                for hk, hv in resp_headers.items():
+                    self.send_header(hk, hv)
                 self.end_headers()
                 self.wfile.write(resp_bytes)
 
@@ -290,3 +297,188 @@ class LlmClientCitationsAndSafetyTests(unittest.TestCase):
         out = buf.getvalue()
         self.assertIn("[groq] not configured", out)
         self.assertIn("[gemini] not configured", out)
+
+    def test_token_pacing_header_cooldown_quotas_cache_and_e2e(self) -> None:
+        from app.database import Database
+        from app.intent import Intent
+        from app.llm import (
+            _is_in_cooldown,
+            check_and_consume_quota,
+            get_cached_answer,
+            purge_session_llm_state,
+            purge_thread_llm_state,
+        )
+        from app.metrics import metrics
+        from app.tasks import TaskManager
+
+        metrics.reset()
+        reset_provider_cooldowns()
+
+        # 1) Token pacing skips Groq when 80% of GROQ_TPM_LIMIT would be exceeded
+        groq_srv = _FakeOpenAIServer(lambda *_a: _chat_ok("from groq [1]"))
+        gemini_srv = _FakeOpenAIServer(lambda *_a: _chat_ok("from gemini [1]"))
+        try:
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "LLM_ENABLED": "1",
+                    "LLM_PROVIDERS": "groq,gemini",
+                    "GROQ_API_KEY": "gsk_test1234567890",
+                    "GROQ_API_BASE": groq_srv.base_url,
+                    "GROQ_TPM_LIMIT": "1000",  # 80% = 800 tokens; est_tokens (~150+700) > 800 -> skip groq
+                    "GEMINI_API_KEY": "AIzaTest1234567890",
+                    "GEMINI_API_BASE": gemini_srv.base_url,
+                },
+                clear=False,
+            ):
+                res = answer_with_llm("What does Pro cost?", self.chunks)
+                self.assertIsNotNone(res)
+                assert res is not None
+                self.assertEqual(res["provider"], "gemini")
+                self.assertEqual(len(groq_srv.calls), 0)
+                self.assertGreater(metrics.get("llm_tokens_total", provider="gemini"), 0)
+        finally:
+            groq_srv.close()
+            gemini_srv.close()
+
+        # 2) Header-driven cooldown (Retry-After: 1)
+        reset_provider_cooldowns()
+        hdr_srv = _FakeOpenAIServer(lambda *_a: (429, {"Retry-After": "1"}, b'{"error":"rl"}'))
+        try:
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "LLM_ENABLED": "1",
+                    "LLM_PROVIDERS": "groq",
+                    "GROQ_API_KEY": "gsk_test1234567890",
+                    "GROQ_API_BASE": hdr_srv.base_url,
+                    "LLM_COOLDOWN_S": "60",
+                },
+                clear=False,
+            ):
+                self.assertIsNone(answer_with_llm("Pro?", self.chunks))
+                self.assertTrue(_is_in_cooldown("groq"))
+        finally:
+            hdr_srv.close()
+
+        # 3) E2E TaskManager followup + cache hit (does not consume quota) + quota exhaustion -> extractive
+        reset_provider_cooldowns()
+        metrics.reset()
+        e2e_srv = _FakeOpenAIServer(lambda *_a: _chat_ok("The Pro plan is $29/month [1]."))
+        db = Database(":memory:")
+        mgr = TaskManager(db=db, max_workers=2, queue_capacity=10)
+        try:
+            db.ensure_session("s-e2e")
+            db.ensure_session("s-other")
+            db.create_thread("t-e2e", "E2E", session_id="s-e2e")
+            db.save_crawl_page(
+                {
+                    "url": "https://acme.test/pricing",
+                    "final_url": "https://acme.test/pricing",
+                    "host": "acme.test",
+                    "origin": "primary",
+                    "depth": 0,
+                    "title": "Pricing",
+                    "text": "The Pro plan is $29/month.",
+                },
+                task_id="task-c", thread_id="t-e2e", session_id="s-e2e",
+            )
+            db.build_chunks_for_task("task-c", "t-e2e", "s-e2e")
+            db.update_thread_context("t-e2e", {
+                "target_url": "https://acme.test/pricing",
+                "host": "acme.test",
+                "crawled_at": 1000.0,
+                "crawl_doc": {
+                    "status": "success",
+                    "host": "acme.test",
+                    "pages": [{"url": "https://acme.test/pricing", "title": "Pricing", "headings": [], "word_count": 5, "excerpt": "The Pro plan is $29/month."}],
+                    "errors": [],
+                },
+            })
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "LLM_ENABLED": "1",
+                    "LLM_PROVIDERS": "groq",
+                    "GROQ_API_KEY": "gsk_test1234567890",
+                    "GROQ_API_BASE": e2e_srv.base_url,
+                    "LLM_SESSION_DAILY_LIMIT": "1",
+                    "LLM_GLOBAL_DAILY_BUDGET": "5",
+                },
+                clear=False,
+            ):
+                fu1 = mgr.submit(
+                    "Pro price?",
+                    Intent(task_type="thread_followup", url="https://acme.test/pricing", max_pages=1, notes=("Pro price?",)),
+                    thread_id="t-e2e",
+                    session_id="s-e2e",
+                )
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and fu1.status not in ("succeeded", "failed"):
+                    time.sleep(0.05)
+                self.assertEqual(fu1.status, "succeeded")
+                assert fu1.result is not None
+                self.assertEqual(fu1.result["answer_mode"], "llm")
+                self.assertEqual(fu1.result["provider"], "groq")
+                self.assertEqual(len(e2e_srv.calls), 1)
+
+                # Cache hit for same question (does NOT consume quota or hit server)
+                fu2 = mgr.submit(
+                    "  pro   price? ",
+                    Intent(task_type="thread_followup", url="https://acme.test/pricing", max_pages=1, notes=("  pro   price? ",)),
+                    thread_id="t-e2e",
+                    session_id="s-e2e",
+                )
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and fu2.status not in ("succeeded", "failed"):
+                    time.sleep(0.05)
+                assert fu2.result is not None
+                self.assertEqual(fu2.result["answer_mode"], "llm")
+                self.assertEqual(len(e2e_srv.calls), 1)
+                self.assertEqual(metrics.get("llm_cache_hits_total"), 1)
+
+                # Different session cannot read s-e2e's cache
+                self.assertIsNone(get_cached_answer("s-other", "t-e2e", "Pro price?", "1000.0:1", "groq:llama-3.1-8b-instant"))
+
+                # New question hits session daily limit (1) -> degrades cleanly to extractive
+                fu3 = mgr.submit(
+                    "Tell me about the plan",
+                    Intent(task_type="thread_followup", url="https://acme.test/pricing", max_pages=1, notes=("Tell me about the plan",)),
+                    thread_id="t-e2e",
+                    session_id="s-e2e",
+                )
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and fu3.status not in ("succeeded", "failed"):
+                    time.sleep(0.05)
+                assert fu3.result is not None
+                self.assertEqual(fu3.result["answer_mode"], "extractive")
+                self.assertIn("limit", fu3.result["answer_note"].lower())
+
+                # Purge on thread/session delete clears cache & quota
+                purge_thread_llm_state("s-e2e", "t-e2e")
+                self.assertIsNone(get_cached_answer("s-e2e", "t-e2e", "Pro price?", "1000.0:1", "groq:llama-3.1-8b-instant"))
+                purge_session_llm_state("s-e2e")
+                ok_after_purge, _ = check_and_consume_quota("s-e2e")
+                self.assertTrue(ok_after_purge)
+        finally:
+            mgr.shutdown()
+            e2e_srv.close()
+
+        # 4) Concurrent quota & cache safety
+        reset_provider_cooldowns()
+        errors: list[Exception] = []
+
+        def _worker(idx: int) -> None:
+            try:
+                for _ in range(5):
+                    check_and_consume_quota(f"sess-{idx % 3}")
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])

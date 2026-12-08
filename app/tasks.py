@@ -1003,12 +1003,16 @@ class TaskManager:
                 if has_pages:
                     search_query = build_followup_search_query(question, context.get("history"))
                     chunks = self.db.search_thread_chunks(task.thread_id, task.session_id, search_query)
+                    crawl_identity = f"{context.get('crawled_at', '')}:{len(crawl_doc.get('pages', []))}"
                     intel = generate_intelligence(
                         question,
                         crawl_doc,
                         is_followup=True,
                         chunks=chunks,
                         history=context.get("history"),
+                        session_id=task.session_id,
+                        thread_id=task.thread_id,
+                        crawl_identity=crawl_identity,
                     )
                 else:
                     intel = generate_intelligence(question, crawl_doc, is_followup=True)

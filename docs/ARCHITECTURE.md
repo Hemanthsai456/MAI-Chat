@@ -104,7 +104,7 @@ MAI-Chat solves these issues through a strictly bounded, isolated, and internall
 
 ### 2.4 Persistent Storage & Versioned Migrations (`app/database.py`)
 - **SQLite Engine:** Persistent SQLite database configured with Write-Ahead Logging (`WAL`) and synchronous normal for high throughput and durability.
-- **Versioned Migrations:** Real migration framework using a `schema_versions` table and versioned migration functions (`v1`: base schema; `v2`: `stages_json` column; `v3`: threads & messages; `v4`: anonymous sessions; `v5`: `crawl_pages` full-text table with `UNIQUE(task_id, final_url)` and explicit cascade/orphan deletes).
+- **Versioned Migrations:** Real migration framework using a `schema_versions` table and versioned migration functions (`v1`: base schema; `v2`: `stages_json` column; `v3`: threads & messages; `v4`: anonymous sessions; `v5`: `crawl_pages` full-text table with `UNIQUE(task_id, final_url)` and explicit cascade/orphan deletes; `v6`: `crawl_chunks` + `crawl_chunks_fts` external-content FTS5 index with insert/delete triggers).
 - **Honest Restart Recovery:** On startup, `recover_interrupted_tasks()` scans for tasks left in `queued` or `running` state and updates them to `failed` with an explicit reason ("Server restarted while task was in progress; marked as interrupted.").
 
 ### 2.5 Security-Focused Crawler CLI (`tools/site_crawler.py`)
@@ -121,9 +121,10 @@ MAI-Chat solves these issues through a strictly bounded, isolated, and internall
 - **Post-Execution Separation:** Runs after crawler output is parsed; partial page results may also be analyzed. The crawler has zero dependency on AI reasoning.
 - **Untrusted Input Handling:** Crawled page contents are wrapped in `<crawled_evidence>` delimiters and identified as untrusted. The intelligence module has no shell/CLI execution capability. Prompt delimiters are a mitigation, not a guarantee of model-level prompt-injection resistance.
 - **Evidence Validation:** LLM output must pass schema checks, use URLs belonging to crawled pages, provide supporting quotes found in the cited page text, and use entity names present in page text or extracted structured data. Lexical checks reduce obvious fabrication but do not prove semantic entailment.
-- **Dual-Mode Synthesis:**
-  - *Offline Deterministic Engine:* Operates without an external API key. Uses rule-based sentence alignment, keyword matching, entity type heuristics, and heading taxonomies.
-  - *Optional LLM Synthesis:* When `LLM_API_KEY` is present, formats a bounded prompt to generate natural-language answers and entity classifications.
+- **Retrieval, Provider Chain, Quotas & Cache (Phase 5A):**
+  - *Chunking & FTS5:* Crawled pages are chunked into 800–1,200 char sections (`crawl_chunks`) indexed by `crawl_chunks_fts` (`unicode61` BM25) with automatic token-overlap fallback if FTS5 is unavailable. Queries are sanitized, stopword-filtered, and diversified (`k=8`, max 2 per page).
+  - *Provider Chain & Token Pacing:* `app/llm.py` tries `LLM_PROVIDERS` (`groq,gemini`) with an 80% TPM/TPD token budget check, header-driven cooldowns (`Retry-After`, `x-ratelimit-*`), and automatic fallback to offline `extractive` (or `not_found` when retrieval returns no chunks).
+  - *Quotas & Cache:* In-memory per-session (`10/hr`, `25/day`) and global (`200/day`) call budgets plus a bounded LRU+TTL answer cache (`200` entries, `3600s` TTL) scoped by `(session_id, thread_id)` and purged on thread/session delete or expiry. On Render free tier, in-memory counters and cache reset on restart/spin-down (so the global daily budget is best-effort and provider `429` + cooldown are the real guard).
 - **Fail-Safe Circuit Breaker:** Bounded by a 10.0-second network timeout and 32KB payload cap. If the LLM call times out, encounters a network error, or produces an invalid JSON schema, execution immediately falls back to the deterministic analysis without failing the crawl or discarding data.
 - **Transparent Grounding:** Categorizes all confidence strictly into `"supported"`, `"partially supported"`, or `"not found in the crawled content"`. Hallucinated percentage scores and calibrated probabilities are forbidden.
 

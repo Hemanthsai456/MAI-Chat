@@ -25,7 +25,15 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-from .llm import answer_with_llm, is_llm_enabled
+from .llm import (
+    answer_with_llm,
+    check_and_consume_quota,
+    get_cached_answer,
+    get_provider_configs,
+    is_llm_enabled,
+    store_cached_answer,
+)
+from .metrics import metrics
 from .retrieval import tokenize_query
 
 log = logging.getLogger("buildsprint.intelligence")
@@ -49,6 +57,9 @@ def generate_intelligence(
     is_followup: bool = False,
     chunks: list[dict[str, Any]] | None = None,
     history: list[dict[str, Any]] | None = None,
+    session_id: str | None = None,
+    thread_id: str | None = None,
+    crawl_identity: str = "",
 ) -> dict[str, Any]:
     """Generate structured website intelligence grounded strictly in validated crawler output.
 
@@ -57,12 +68,30 @@ def generate_intelligence(
     """
     clean_question = (question or "").strip()
     if chunks is not None:
-        if chunks and is_llm_enabled():
+        if not chunks:
+            return _generate_chunk_extractive_intelligence(clean_question, doc, chunks, is_followup=is_followup)
+        providers = get_provider_configs()
+        if is_llm_enabled() and providers:
+            model_key = ",".join(f"{p.name}:{p.model}" for p in providers)
+            cached = get_cached_answer(session_id, thread_id, clean_question, crawl_identity, model_key)
+            if cached is not None:
+                return cached
+            allowed, quota_reason = check_and_consume_quota(session_id)
+            if not allowed:
+                ext = _generate_chunk_extractive_intelligence(clean_question, doc, chunks, is_followup=is_followup)
+                ext["answer_note"] = (
+                    f"This answer was assembled from the crawled pages without an AI model ({quota_reason})."
+                )
+                return ext
             try:
                 llm_res = answer_with_llm(clean_question, chunks, history=history)
                 if llm_res:
-                    return _build_chunk_llm_intelligence(clean_question, doc, chunks, llm_res)
+                    built = _build_chunk_llm_intelligence(clean_question, doc, chunks, llm_res)
+                    store_cached_answer(session_id, thread_id, clean_question, crawl_identity, model_key, built)
+                    return built
+                metrics.inc("llm_fallbacks_total", reason="all_providers_failed")
             except Exception as exc:
+                metrics.inc("llm_fallbacks_total", reason="unexpected_error")
                 log.warning("LLM answer failed (%s); falling back to extractive answer", exc)
         return _generate_chunk_extractive_intelligence(clean_question, doc, chunks, is_followup=is_followup)
 

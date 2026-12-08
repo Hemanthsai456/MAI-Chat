@@ -1,6 +1,7 @@
-"""OpenAI-compatible LLM provider chain, cooldowns, prompt safety, and citation post-processing."""
+"""OpenAI-compatible LLM provider chain, token pacing, header cooldowns, quotas, and answer cache."""
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -8,12 +9,14 @@ import re
 import threading
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
+from collections import OrderedDict, deque
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 from .logging_config import redact_secrets
+from .metrics import metrics
 
 log = logging.getLogger("buildsprint.llm")
 
@@ -24,9 +27,17 @@ _DELIMITER_NEUTRALIZE_RE = re.compile(
     r"(</?(?:source|crawled_evidence)\b[^>]*>|\b(?:SYSTEM|ASSISTANT|USER)\s*:)",
     re.IGNORECASE,
 )
+_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|s|m|h)", re.IGNORECASE)
 
-_COOLDOWN_LOCK = threading.Lock()
-_PROVIDER_STATE: dict[str, dict[str, float | int]] = {}
+_STATE_LOCK = threading.Lock()
+_PROVIDER_STATE: dict[str, dict[str, Any]] = {}
+_QUOTA_STATE: dict[str, Any] = {
+    "global_day": "",
+    "global_count": 0,
+    "session_hourly": {},   # session_id -> deque[float]
+    "session_daily": {},    # session_id -> tuple[str, int]
+}
+_CACHE_STORE: OrderedDict[tuple[str, str, str, str, str], tuple[float, dict[str, Any]]] = OrderedDict()
 
 
 @dataclass(frozen=True)
@@ -35,6 +46,8 @@ class ProviderConfig:
     api_base: str
     api_key: str
     model: str
+    tpm_limit: int
+    tpd_limit: int
 
 
 def is_llm_enabled() -> bool:
@@ -86,8 +99,10 @@ def get_provider_configs() -> list[ProviderConfig]:
             key = (os.environ.get("GROQ_API_KEY") or os.environ.get("GROQ_API") or "").strip()
             if key:
                 base = os.environ.get("GROQ_API_BASE", "https://api.groq.com/openai/v1").strip().rstrip("/")
-                model = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
-                providers.append(ProviderConfig("groq", base, key, model))
+                model = os.environ.get("GROQ_MODEL", "llama-3.1-8b-instant").strip()
+                tpm = _env_int("GROQ_TPM_LIMIT", 8000, 1000, 10_000_000)
+                tpd = _env_int("GROQ_TPD_LIMIT", 200_000, 1000, 100_000_000)
+                providers.append(ProviderConfig("groq", base, key, model, tpm, tpd))
         elif name == "gemini":
             key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API") or "").strip()
             if key:
@@ -95,47 +110,277 @@ def get_provider_configs() -> list[ProviderConfig]:
                     "GEMINI_API_BASE",
                     "https://generativelanguage.googleapis.com/v1beta/openai",
                 ).strip().rstrip("/")
-                model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-                providers.append(ProviderConfig("gemini", base, key, model))
+                model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+                tpm = _env_int("GEMINI_TPM_LIMIT", 250_000, 1000, 10_000_000)
+                tpd = _env_int("GEMINI_TPD_LIMIT", 1_000_000, 1000, 100_000_000)
+                providers.append(ProviderConfig("gemini", base, key, model, tpm, tpd))
 
     if not providers:
         legacy_key = (os.environ.get("LLM_API_KEY") or "").strip()
         if legacy_key:
             base = os.environ.get("LLM_API_BASE", "https://api.openai.com/v1").strip().rstrip("/")
             model = os.environ.get("LLM_MODEL", "gpt-3.5-turbo").strip()
-            providers.append(ProviderConfig("legacy", base, legacy_key, model))
+            providers.append(ProviderConfig("legacy", base, legacy_key, model, 60_000, 1_000_000))
 
     return providers
 
 
 def reset_provider_cooldowns() -> None:
-    """Clear in-memory provider cooldown state (for tests)."""
-    with _COOLDOWN_LOCK:
+    """Clear in-memory provider cooldown, token pacing, quota, and cache state (for tests)."""
+    with _STATE_LOCK:
         _PROVIDER_STATE.clear()
+        _QUOTA_STATE["global_day"] = ""
+        _QUOTA_STATE["global_count"] = 0
+        _QUOTA_STATE["session_hourly"].clear()
+        _QUOTA_STATE["session_daily"].clear()
+        _CACHE_STORE.clear()
+
+
+def purge_session_llm_state(session_id: str | None) -> None:
+    """Remove cached answers and quota counters for a deleted or expired session."""
+    if not session_id:
+        return
+    with _STATE_LOCK:
+        _QUOTA_STATE["session_hourly"].pop(session_id, None)
+        _QUOTA_STATE["session_daily"].pop(session_id, None)
+        to_del = [k for k in _CACHE_STORE if k[0] == session_id]
+        for k in to_del:
+            _CACHE_STORE.pop(k, None)
+
+
+def purge_thread_llm_state(session_id: str | None, thread_id: str | None) -> None:
+    """Remove cached answers for a deleted thread."""
+    if not session_id or not thread_id:
+        return
+    with _STATE_LOCK:
+        to_del = [k for k in _CACHE_STORE if k[0] == session_id and k[1] == thread_id]
+        for k in to_del:
+            _CACHE_STORE.pop(k, None)
+
+
+def _utc_day() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def check_and_consume_quota(session_id: str | None) -> tuple[bool, str | None]:
+    """Enforce global daily and per-session hourly/daily LLM call budgets."""
+    global_cap = _env_int("LLM_GLOBAL_DAILY_BUDGET", 200, 1, 100_000)
+    sess_hr_cap = _env_int("LLM_SESSION_HOURLY_LIMIT", 10, 1, 10_000)
+    sess_day_cap = _env_int("LLM_SESSION_DAILY_LIMIT", 25, 1, 10_000)
+    now = time.monotonic()
+    today = _utc_day()
+
+    with _STATE_LOCK:
+        if _QUOTA_STATE["global_day"] != today:
+            _QUOTA_STATE["global_day"] = today
+            _QUOTA_STATE["global_count"] = 0
+        if _QUOTA_STATE["global_count"] >= global_cap:
+            metrics.inc("llm_quota_blocks_total", scope="global_daily")
+            return False, "global daily LLM budget reached"
+
+        if session_id:
+            hr_q: deque[float] = _QUOTA_STATE["session_hourly"].setdefault(session_id, deque())
+            cutoff = now - 3600.0
+            while hr_q and hr_q[0] < cutoff:
+                hr_q.popleft()
+            if len(hr_q) >= sess_hr_cap:
+                metrics.inc("llm_quota_blocks_total", scope="session_hourly")
+                return False, "session hourly LLM limit reached"
+
+            s_day, s_cnt = _QUOTA_STATE["session_daily"].get(session_id, (today, 0))
+            if s_day != today:
+                s_cnt = 0
+            if s_cnt >= sess_day_cap:
+                metrics.inc("llm_quota_blocks_total", scope="session_daily")
+                return False, "session daily LLM limit reached"
+
+            hr_q.append(now)
+            _QUOTA_STATE["session_daily"][session_id] = (today, s_cnt + 1)
+
+        _QUOTA_STATE["global_count"] += 1
+        return True, None
+
+
+def get_cached_answer(
+    session_id: str | None,
+    thread_id: str | None,
+    question: str,
+    crawl_identity: str,
+    model_key: str,
+) -> dict[str, Any] | None:
+    """Look up a cached answer scoped strictly to (session_id, thread_id)."""
+    if not session_id or not thread_id:
+        return None
+    norm_q = " ".join((question or "").lower().split())
+    key = (session_id, thread_id, norm_q, crawl_identity, model_key)
+    now = time.monotonic()
+    with _STATE_LOCK:
+        entry = _CACHE_STORE.get(key)
+        if entry is None:
+            return None
+        expires_at, val = entry
+        if expires_at <= now:
+            _CACHE_STORE.pop(key, None)
+            return None
+        _CACHE_STORE.move_to_end(key)
+        metrics.inc("llm_cache_hits_total")
+        return copy.deepcopy(val)
+
+
+def store_cached_answer(
+    session_id: str | None,
+    thread_id: str | None,
+    question: str,
+    crawl_identity: str,
+    model_key: str,
+    value: dict[str, Any],
+) -> None:
+    """Store an LLM answer in the bounded per-session/thread LRU+TTL cache."""
+    if not session_id or not thread_id:
+        return
+    max_entries = _env_int("LLM_CACHE_MAX_ENTRIES", 200, 10, 5000)
+    ttl_s = _env_float("LLM_CACHE_TTL_S", 3600.0, 10.0, 86400.0)
+    norm_q = " ".join((question or "").lower().split())
+    key = (session_id, thread_id, norm_q, crawl_identity, model_key)
+    with _STATE_LOCK:
+        _CACHE_STORE[key] = (time.monotonic() + ttl_s, copy.deepcopy(value))
+        _CACHE_STORE.move_to_end(key)
+        while len(_CACHE_STORE) > max_entries:
+            _CACHE_STORE.popitem(last=False)
+
+
+def _get_provider_bucket(provider: str) -> dict[str, Any]:
+    today = _utc_day()
+    st = _PROVIDER_STATE.get(provider)
+    if st is None:
+        st = {
+            "failures": 0,
+            "cooldown_until": 0.0,
+            "tpm_events": deque(),  # (monotonic_ts, tokens)
+            "tpd_day": today,
+            "tpd_tokens": 0,
+        }
+        _PROVIDER_STATE[provider] = st
+    elif st.get("tpd_day") != today:
+        st["tpd_day"] = today
+        st["tpd_tokens"] = 0
+    return st
 
 
 def _is_in_cooldown(provider: str) -> bool:
     now = time.monotonic()
-    with _COOLDOWN_LOCK:
+    with _STATE_LOCK:
         st = _PROVIDER_STATE.get(provider)
         if not st:
             return False
         return float(st.get("cooldown_until", 0.0)) > now
 
 
-def _record_success(provider: str) -> None:
-    with _COOLDOWN_LOCK:
-        _PROVIDER_STATE[provider] = {"failures": 0, "cooldown_until": 0.0}
-
-
-def _record_failure(provider: str, *, immediate_cooldown: bool, cooldown_s: float) -> None:
+def _would_exceed_token_budget(cfg: ProviderConfig, est_tokens: int) -> str | None:
+    """Return reason string if est_tokens would exceed safety_ratio (default 80%) of TPM or TPD."""
+    ratio = _env_float("LLM_TOKEN_SAFETY_RATIO", 0.80, 0.10, 1.0)
     now = time.monotonic()
-    with _COOLDOWN_LOCK:
-        st = _PROVIDER_STATE.setdefault(provider, {"failures": 0, "cooldown_until": 0.0})
+    with _STATE_LOCK:
+        st = _get_provider_bucket(cfg.name)
+        events: deque[tuple[float, int]] = st["tpm_events"]
+        cutoff = now - 60.0
+        while events and events[0][0] < cutoff:
+            events.popleft()
+        tpm_used = sum(tok for _, tok in events)
+        if tpm_used + est_tokens > int(cfg.tpm_limit * ratio):
+            return "tpm_budget"
+        if int(st["tpd_tokens"]) + est_tokens > int(cfg.tpd_limit * ratio):
+            return "tpd_budget"
+        return None
+
+
+def _record_token_usage(provider: str, tokens: int) -> None:
+    if tokens <= 0:
+        return
+    now = time.monotonic()
+    with _STATE_LOCK:
+        st = _get_provider_bucket(provider)
+        st["tpm_events"].append((now, tokens))
+        st["tpd_tokens"] = int(st["tpd_tokens"]) + tokens
+    metrics.inc("llm_tokens_total", amount=tokens, provider=provider)
+
+
+def _parse_reset_duration(raw: str | None) -> float | None:
+    if not raw or not raw.strip():
+        return None
+    s = raw.strip()
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    total = 0.0
+    matched = False
+    for num_str, unit in _DURATION_PART_RE.findall(s):
+        matched = True
+        val = float(num_str)
+        u = unit.lower()
+        if u == "ms":
+            total += val / 1000.0
+        elif u == "s":
+            total += val
+        elif u == "m":
+            total += val * 60.0
+        elif u == "h":
+            total += val * 3600.0
+    return total if matched else None
+
+
+def _cooldown_from_headers(headers: Any, default_s: float) -> float | None:
+    """Compute cooldown seconds from Retry-After or x-ratelimit-* headers if present."""
+    if headers is None:
+        return None
+    retry_after = headers.get("retry-after") or headers.get("Retry-After")
+    parsed_ra = _parse_reset_duration(retry_after)
+    if parsed_ra is not None and parsed_ra > 0:
+        return min(max(parsed_ra, 1.0), 300.0)
+
+    for rem_key, rst_key in (
+        ("x-ratelimit-remaining-tokens", "x-ratelimit-reset-tokens"),
+        ("x-ratelimit-remaining-requests", "x-ratelimit-reset-requests"),
+    ):
+        rem_raw = headers.get(rem_key)
+        if rem_raw is not None:
+            try:
+                if int(str(rem_raw).strip()) <= 0:
+                    rst = _parse_reset_duration(headers.get(rst_key))
+                    if rst is not None and rst > 0:
+                        return min(max(rst, 1.0), 300.0)
+                    return default_s
+            except ValueError:
+                pass
+    return None
+
+
+def _record_success(provider: str, headers: Any = None) -> None:
+    now = time.monotonic()
+    header_cd = _cooldown_from_headers(headers, 0.0)
+    with _STATE_LOCK:
+        st = _get_provider_bucket(provider)
+        st["failures"] = 0
+        st["cooldown_until"] = (now + header_cd) if (header_cd and header_cd > 0) else 0.0
+
+
+def _record_failure(
+    provider: str,
+    *,
+    immediate_cooldown: bool,
+    cooldown_s: float,
+    headers: Any = None,
+) -> None:
+    now = time.monotonic()
+    header_cd = _cooldown_from_headers(headers, cooldown_s)
+    effective_cd = header_cd if header_cd is not None else cooldown_s
+    with _STATE_LOCK:
+        st = _get_provider_bucket(provider)
         failures = int(st.get("failures", 0)) + 1
         st["failures"] = failures
-        if immediate_cooldown or failures >= 2:
-            st["cooldown_until"] = now + cooldown_s
+        if immediate_cooldown or header_cd is not None or failures >= 2:
+            st["cooldown_until"] = now + effective_cd
 
 
 def _neutralize_for_prompt(text: str) -> str:
@@ -193,10 +438,7 @@ def answer_with_llm(
     *,
     history: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
-    """Query configured OpenAI-compatible providers in order with cooldown and grounding rules.
-
-    Returns None when LLM is disabled, unconfigured, or all providers fail.
-    """
+    """Query configured OpenAI-compatible providers in order with token pacing and header cooldowns."""
     if not is_llm_enabled() or not chunks:
         return None
     providers = get_provider_configs()
@@ -206,11 +448,11 @@ def answer_with_llm(
     timeout_s = _env_float("LLM_TIMEOUT_S", 12.0, 1.0, 60.0)
     total_budget_s = _env_float("LLM_TOTAL_BUDGET_S", 20.0, 1.0, 120.0)
     cooldown_s = _env_float("LLM_COOLDOWN_S", 60.0, 1.0, 600.0)
-    max_tokens = _env_int("LLM_MAX_TOKENS", 900, 100, 4096)
+    max_tokens = _env_int("LLM_MAX_TOKENS", 700, 100, 4096)
     max_resp_bytes = _env_int("LLM_MAX_RESPONSE_BYTES", 65_536, 1024, 524_288)
-    prompt_char_budget = _env_int("LLM_PROMPT_CHAR_BUDGET", 12_000, 1000, 40_000)
-    history_turns = _env_int("LLM_HISTORY_TURNS", 4, 0, 10)
-    history_turn_chars = _env_int("LLM_HISTORY_TURN_CHARS", 400, 50, 1000)
+    prompt_char_budget = _env_int("LLM_PROMPT_CHAR_BUDGET", 8_000, 1000, 40_000)
+    history_turns = _env_int("LLM_HISTORY_TURNS", 3, 0, 10)
+    history_turn_chars = _env_int("LLM_HISTORY_TURN_CHARS", 300, 50, 1000)
 
     all_sources: list[dict[str, Any]] = []
     source_blocks: list[str] = []
@@ -268,16 +510,24 @@ def answer_with_llm(
     )
     messages.append({"role": "user", "content": user_content})
 
+    est_input_tokens = max(1, sum(len(m["content"]) for m in messages) // 4)
+    est_total_tokens = est_input_tokens + max_tokens
+
     started = time.monotonic()
     for cfg in providers:
         remaining = total_budget_s - (time.monotonic() - started)
         if remaining <= 0.2:
+            metrics.inc("llm_fallbacks_total", reason="total_budget")
             break
         if _is_in_cooldown(cfg.name):
-            log.info(
-                "llm_call",
-                extra={"provider": cfg.name, "model": cfg.model, "outcome": "skipped_cooldown"},
-            )
+            metrics.inc("llm_fallbacks_total", reason="cooldown")
+            log.info("llm_call", extra={"provider": cfg.name, "model": cfg.model, "outcome": "skipped_cooldown"})
+            continue
+        budget_reason = _would_exceed_token_budget(cfg, est_total_tokens)
+        if budget_reason is not None:
+            metrics.inc("llm_quota_blocks_total", scope=f"{cfg.name}_{budget_reason}")
+            metrics.inc("llm_fallbacks_total", reason=budget_reason)
+            log.info("llm_call", extra={"provider": cfg.name, "model": cfg.model, "outcome": f"skipped_{budget_reason}"})
             continue
 
         req_started = time.monotonic()
@@ -290,8 +540,6 @@ def answer_with_llm(
         }
         headers = {
             "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": "MAI-Chat/2.0",
             "Authorization": f"Bearer {cfg.api_key}",
         }
         req = urllib.request.Request(
@@ -301,16 +549,13 @@ def answer_with_llm(
             method="POST",
         )
         try:
-            host_only = (urllib.parse.urlsplit(url).hostname or "").lower()
-            if host_only in ("127.0.0.1", "localhost", "::1"):
-                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                cm = opener.open(req, timeout=min(timeout_s, remaining))
-            else:
-                cm = urllib.request.urlopen(req, timeout=min(timeout_s, remaining))
-            with cm as resp:
+            with urllib.request.urlopen(req, timeout=min(timeout_s, remaining)) as resp:
+                resp_headers = resp.headers
                 raw_body = resp.read(max_resp_bytes + 1)
             if len(raw_body) > max_resp_bytes:
                 _record_failure(cfg.name, immediate_cooldown=False, cooldown_s=cooldown_s)
+                metrics.inc("llm_calls_total", provider=cfg.name, outcome="oversized")
+                metrics.inc("llm_fallbacks_total", reason="oversized_response")
                 log.warning(
                     "llm_call",
                     extra={
@@ -325,9 +570,24 @@ def answer_with_llm(
             data = json.loads(raw_body.decode("utf-8"))
             content = str(data["choices"][0]["message"]["content"])
             usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+            reported_total = usage.get("total_tokens")
+            if isinstance(reported_total, int) and reported_total > 0:
+                used_tokens = reported_total
+            else:
+                pt = usage.get("prompt_tokens")
+                ct = usage.get("completion_tokens")
+                if isinstance(pt, int) and isinstance(ct, int) and (pt + ct) > 0:
+                    used_tokens = pt + ct
+                else:
+                    used_tokens = est_input_tokens + max(1, len(content) // 4)
+
+            _record_token_usage(cfg.name, used_tokens)
+
             answer, cited_sources, mode = _postprocess_answer(content, all_sources)
             if not answer:
                 _record_failure(cfg.name, immediate_cooldown=False, cooldown_s=cooldown_s)
+                metrics.inc("llm_calls_total", provider=cfg.name, outcome="empty")
+                metrics.inc("llm_fallbacks_total", reason="empty_answer")
                 log.warning(
                     "llm_call",
                     extra={
@@ -339,7 +599,8 @@ def answer_with_llm(
                 )
                 continue
 
-            _record_success(cfg.name)
+            _record_success(cfg.name, headers=resp_headers)
+            metrics.inc("llm_calls_total", provider=cfg.name, outcome="ok")
             log.info(
                 "llm_call",
                 extra={
@@ -360,7 +621,9 @@ def answer_with_llm(
             }
         except urllib.error.HTTPError as exc:
             is_429 = exc.code == 429
-            _record_failure(cfg.name, immediate_cooldown=is_429, cooldown_s=cooldown_s)
+            _record_failure(cfg.name, immediate_cooldown=is_429, cooldown_s=cooldown_s, headers=exc.headers)
+            metrics.inc("llm_calls_total", provider=cfg.name, outcome=f"http_{exc.code}")
+            metrics.inc("llm_fallbacks_total", reason=f"http_{exc.code}")
             log.warning(
                 "llm_call",
                 extra={
@@ -373,6 +636,8 @@ def answer_with_llm(
             continue
         except Exception as exc:
             _record_failure(cfg.name, immediate_cooldown=False, cooldown_s=cooldown_s)
+            metrics.inc("llm_calls_total", provider=cfg.name, outcome="error")
+            metrics.inc("llm_fallbacks_total", reason="error")
             log.warning(
                 "llm_call: %s",
                 redact_secrets(str(exc)),

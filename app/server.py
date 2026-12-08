@@ -48,6 +48,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .database import Database
 from .intent import IntentError, parse_intent, route_thread_message
+from .llm import purge_session_llm_state, purge_thread_llm_state
 from .logging_config import configure_logging, redact_secrets
 from .metrics import metrics
 from .registry import list_tools
@@ -1029,6 +1030,7 @@ def create_app(manager: TaskManager) -> FastAPI:
 
         deleted = manager.db.delete_thread(thread_id, session_id=session_id)
         if deleted:
+            purge_thread_llm_state(session_id, thread_id)
             return UTF8JSONResponse({"deleted": True}, status_code=200)
         return UTF8JSONResponse({"error": "thread not found"}, status_code=404)
 
@@ -1039,6 +1041,7 @@ def create_app(manager: TaskManager) -> FastAPI:
     ) -> UTF8JSONResponse:
         manager.cancel_session_tasks(session_id)
         manager.db.delete_session(session_id)
+        purge_session_llm_state(session_id)
         resp = UTF8JSONResponse({"deleted": True}, status_code=200)
         scheme = getattr(request.state, "scheme", "http")
         resp.headers["Set-Cookie"] = build_clear_session_cookie(secure=(scheme == "https"))
