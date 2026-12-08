@@ -23,6 +23,7 @@ Endpoints:
 """
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import logging
@@ -304,6 +305,42 @@ async def _read_json_body(request: Request, optional: bool = False) -> dict[str,
     return body
 
 
+async def _drain_request_body(
+    request: Request,
+    max_bytes: int = MAX_BODY_BYTES,
+    timeout_s: float = 1.0,
+) -> None:
+    """Safely drain a small declared request body before an early rejection.
+
+    Only drains when Content-Length is present, parses as an integer, and is
+    <= max_bytes. Bounds the read by timeout_s and max_bytes and swallows any
+    timeout or disconnect error so a stalled client cannot hold the connection.
+    """
+    raw_len = request.headers.get("Content-Length")
+    if raw_len is None:
+        return
+    try:
+        declared_len = int(raw_len)
+    except ValueError:
+        return
+    if declared_len <= 0 or declared_len > max_bytes:
+        return
+
+    async def _consume() -> None:
+        total = 0
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total >= max_bytes:
+                break
+
+    try:
+        await asyncio.wait_for(_consume(), timeout=timeout_s)
+    except Exception:
+        pass
+
+
 async def read_json_required(request: Request) -> dict[str, Any]:
     return await _read_json_body(request, optional=False)
 
@@ -460,6 +497,7 @@ def create_app(manager: TaskManager) -> FastAPI:
                 allowed = _check_rate_limit_keyed(client_ip, status_poll=is_status_poll)
 
             if not allowed:
+                await _drain_request_body(request)
                 resp: Response = UTF8JSONResponse(
                     {"error": "Rate limit exceeded. Please wait a moment."},
                     status_code=429,
@@ -487,6 +525,7 @@ def create_app(manager: TaskManager) -> FastAPI:
 
         # CSRF Origin check on state-changing /api/ requests
         if not _check_csrf_origin(request):
+            await _drain_request_body(request)
             csrf_resp: Response = UTF8JSONResponse({"error": "Origin not allowed"}, status_code=403)
             if new_cookie_token is not None:
                 csrf_resp.headers["Set-Cookie"] = build_session_cookie(

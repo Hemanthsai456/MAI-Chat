@@ -38,6 +38,7 @@ from app.intent import (
 from app.server import create_server
 from app.tasks import (
     QueueFullError,
+    Task,
     TaskManager,
     ThreadBusyError,
 )
@@ -646,15 +647,24 @@ class ThreadApiTests(unittest.TestCase):
         _, created = self._request("POST", "/api/threads", {"title": "Busy API Thread"})
         t_id = created["id"]
 
-        # Simulate busy task in memory
-        task = self.server.manager.submit("Crawl https://example.com", Intent(task_type="website_crawl", url="https://example.com", max_pages=1), thread_id=t_id)
+        # Seed a busy task directly in memory without enqueueing a live worker
+        task = Task(
+            id=uuid.uuid4().hex,
+            prompt="Crawl https://example.com",
+            intent=Intent(task_type="website_crawl", url="https://example.com", max_pages=1),
+            status="running",
+            thread_id=t_id,
+        )
         with self.server.manager._lock:
-            task.status = "running"
             self.server.manager._tasks[task.id] = task
 
-        status, data = self._request("POST", f"/api/threads/{t_id}/messages", {"prompt": "Followup while busy"})
-        self.assertEqual(status, 409)
-        self.assertIn("Wait for the current answer to finish", data["error"])
+        try:
+            status, data = self._request("POST", f"/api/threads/{t_id}/messages", {"prompt": "Followup while busy"})
+            self.assertEqual(status, 409)
+            self.assertIn("Wait for the current answer to finish", data["error"])
+        finally:
+            with self.server.manager._lock:
+                self.server.manager._tasks.pop(task.id, None)
 
     def test_post_messages_invalid_id_and_not_found(self) -> None:
         status400, _ = self._request("POST", "/api/threads/bad-id/messages", {"prompt": "Hello"})

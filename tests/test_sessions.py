@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.cookiejar
 import json
 import os
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -471,6 +472,53 @@ class SessionIsolationApiTests(unittest.TestCase):
             )
             self.assertEqual(st_403, 403)
             self.assertEqual(b_403["error"], "Origin not allowed")
+
+    def test_csrf_403_with_8kb_body(self) -> None:
+        c = CookieClient(self.base_url)
+        self.assertEqual(c.request("GET", "/api/tools")[0], 200)
+        st, _, body = c.request(
+            "POST",
+            "/api/threads",
+            {"title": "A" * 8000},
+            headers={"Origin": "https://attacker.example"},
+        )
+        self.assertEqual(st, 403)
+        self.assertEqual(body["error"], "Origin not allowed")
+
+    def test_rate_limit_429_post_with_body(self) -> None:
+        c = CookieClient(self.base_url)
+        # Prime session cookie first so the 60 requests below fill the session bucket
+        self.assertEqual(c.request("GET", "/api/tools")[0], 200)
+        for _ in range(60):
+            self.assertEqual(c.request("GET", "/api/tools")[0], 200)
+        st, _, body = c.request("POST", "/api/threads", {"title": "Rate Limited"})
+        self.assertEqual(st, 429)
+        self.assertIn("Rate limit exceeded", body["error"])
+
+    def test_csrf_403_declared_body_never_sent_does_not_hang(self) -> None:
+        host, port = self.server.server_address
+        req = (
+            f"POST /api/threads HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            f"Origin: https://attacker.example\r\n"
+            f"Content-Length: 100\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        start = time.monotonic()
+        with socket.create_connection((host, port), timeout=5.0) as sock:
+            sock.sendall(req)
+            chunks: list[bytes] = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+        elapsed = time.monotonic() - start
+        raw_resp = b"".join(chunks).decode("utf-8", errors="replace")
+        self.assertLess(elapsed, 2.0)
+        self.assertIn("403 Forbidden", raw_resp)
+        self.assertIn("Origin not allowed", raw_resp)
 
     def test_delete_session_clears_data_cookie_and_kills_subprocess(self) -> None:
         alice = CookieClient(self.base_url)
