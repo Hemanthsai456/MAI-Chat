@@ -908,6 +908,9 @@ class TaskManager:
             if ingested_pages or summary_holder[0] is not None:
                 s_doc = summary_holder[0] or {}
                 crawl_summary = dict(s_doc.get("crawl_summary") or {})
+                js_count = sum(1 for p in ingested_pages if isinstance(p, dict) and p.get("js_suspected"))
+                if js_count > 0 or "js_suspected" not in crawl_summary:
+                    crawl_summary["js_suspected"] = js_count
                 if malformed_lines[0]:
                     crawl_summary["malformed_lines"] = malformed_lines[0]
                 if evicted_pages[0]:
@@ -940,6 +943,12 @@ class TaskManager:
                         crawl_summary["partial"] = True
                         crawl_summary["partial_reason"] = assembled_doc["partial_reason"]
                 res = build_result(task.intent, cli, original_prompt=task.prompt, doc=assembled_doc)
+                if ingested_pages and js_count > 0 and js_count * 2 >= len(ingested_pages):
+                    js_note = "Most or all crawled pages appear to need JavaScript, which this tool does not run."
+                    if res.get("summary"):
+                        res["summary"] = f"{res['summary']}\n\nNote: {js_note}"
+                    existing_note = res.get("answer_note")
+                    res["answer_note"] = f"{existing_note} {js_note}".strip() if existing_note else js_note
                 self._set_stage(task, "result_validated", "completed", "Streamed NDJSON pages and summary verified")
                 if task.thread_id and ingested_pages:
                     self.db.replace_thread_crawl_pages(task.thread_id, task.id, session_id=task.session_id)

@@ -355,7 +355,7 @@ class EndToEndTests(unittest.TestCase):
         with urllib.request.urlopen(self.base + "/", timeout=10) as resp:
             self.assertEqual(resp.status, 200)
             self.assertIn("default-src 'self'", resp.headers["Content-Security-Policy"])
-            self.assertIn(b"Website Task Chat", resp.read())
+            self.assertIn(b"Chat with Any Website", resp.read())
 
 
 @unittest.skipUnless(os.environ.get("RUN_LIVE_TESTS") == "1", "set RUN_LIVE_TESTS=1 to hit the public internet")

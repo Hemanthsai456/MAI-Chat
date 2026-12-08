@@ -11,6 +11,14 @@ All `/api/*` endpoints are scoped to an anonymous signed session cookie (`mai_se
 
 ## 1. System & Engine Endpoints
 
+### `GET /health`
+Minimal public health endpoint (exempt from rate limits) returning `status`, `version`, `workers`, `queue_depth`, and `db`.
+
+### `GET /metrics`
+Prometheus text exposition endpoint (exempt from rate limits):
+- When `METRICS_TOKEN` is set: requires `Authorization: Bearer <token>` (`401` if missing, `403` if invalid).
+- When `METRICS_TOKEN` is unset: returns `404` unless the proxy-aware client IP (`TRUSTED_PROXY_COUNT`) is loopback (`127.0.0.1` or `::1`).
+
 ### `GET /api/health`
 Returns system status, active version, and registered CLI tools.
 
@@ -420,3 +428,18 @@ Deletes the current session's threads, messages, and tasks, cancels its active t
 | `MAX_CRAWLS_PER_SESSION_PER_HOUR` | `10` | Maximum crawls per session per hour before HTTP `429`. |
 | `MAX_NEW_SESSIONS_PER_IP_PER_HOUR` | `30` | Maximum new persisted sessions created per IP per hour before HTTP `429`. |
 | `ALLOWED_ORIGINS` | *unset* | Optional comma-separated list of additional allowed `Origin` values for CSRF checks. |
+| `METRICS_TOKEN` | *unset* | Optional Bearer token required for `GET /metrics`; when unset, `/metrics` is loopback-only (`404` otherwise). |
+
+---
+
+## 6. Response Headers & Phase 5–8 Result Fields
+
+- **Response Headers:** Every response includes `X-Request-ID` (per-request ID also recorded in structured JSON logs). `429 Too Many Requests` responses include `Retry-After` (seconds).
+- **Planner Attribution:** `POST /api/tasks` and `POST /api/threads/<id>/messages` include `"planner": "rules" | "llm"` (and `plan.planner`).
+- **Task / Answer Fields (`GET /api/tasks/<id>`):**
+  - `result.sources`: list of `{id, url, title, heading, origin}` (`"primary"` or `"external"`).
+  - `result.answer_mode`: `"llm"`, `"extractive"`, or `"not_found"`.
+  - `result.answer_note`: optional secondary note (including extractive/not-found attribution or JavaScript-requirement notice when most/all pages have `js_suspected`).
+  - `result.provider` / `result.model`: optional provider and model identifiers when `answer_mode == "llm"`.
+  - `result.crawl_summary`: `{pages_fetched, primary_host, external_hosts, skipped, partial, partial_reason, js_suspected, ...}`.
+  - `result.partial` / `result.partial_reason`: boolean and reason string when a crawl stopped early.

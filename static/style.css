@@ -1184,3 +1184,217 @@ details.exec summary {
     scroll-behavior: auto !important;
   }
 }
+
+/* Phase 6: Citations, Sources, Scope Summary, Wake Banner, Privacy Note, Accessibility */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.wake-banner {
+  margin: 10px 18px 0;
+  padding: 9px 14px;
+  border-radius: 8px;
+  font-size: 0.88rem;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text);
+}
+.wake-banner.warning {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border-color: var(--warn-border);
+}
+.wake-banner.hidden {
+  display: none;
+}
+
+.cite-marker {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0 2px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--accent);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  vertical-align: baseline;
+}
+.cite-marker:hover {
+  background: var(--card-hover);
+  border-color: var(--accent);
+}
+
+.answer-note {
+  margin: 8px 0 0;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
+.sources-wrap {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.sources-heading {
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+.sources-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.source-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  transition: border-color 0.2s ease, background-color 0.2s ease;
+}
+.source-item.source-highlight {
+  border-color: var(--accent);
+  background: var(--card-hover);
+}
+.source-num {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.source-info {
+  min-width: 0;
+  flex: 1;
+}
+.source-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.source-link {
+  color: var(--accent);
+  text-decoration: none;
+  font-weight: 500;
+  word-break: break-word;
+}
+.source-link:hover {
+  text-decoration: underline;
+}
+.source-plain {
+  color: var(--text);
+  font-weight: 500;
+  word-break: break-word;
+}
+.source-meta {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  margin-top: 2px;
+  word-break: break-word;
+}
+
+.origin-badge {
+  display: inline-block;
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+}
+.origin-badge.primary {
+  background: var(--ok-bg);
+  color: var(--ok-fg);
+  border-color: var(--ok-border);
+}
+.origin-badge.external {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border-color: var(--warn-border);
+}
+
+.scope-details {
+  margin-top: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  padding: 8px 12px;
+}
+.scope-summary-toggle {
+  cursor: pointer;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--text);
+}
+.scope-body {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+.scope-hosts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.scope-host-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+.scope-js-note {
+  color: var(--warn-fg);
+}
+
+.privacy-note {
+  margin: 6px auto 0;
+  max-width: 860px;
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.danger-btn {
+  color: var(--err-fg);
+  border-color: var(--err-border);
+}
+.danger-btn:hover {
+  background: var(--err-bg);
+}
+
+@media (max-width: 480px) {
+  body, .app-layout, .main-workspace, .chat-container {
+    overflow-x: hidden;
+  }
+  .nav-container {
+    padding: 8px 10px;
+  }
+  .sub-badge {
+    display: none;
+  }
+  .bubble {
+    max-width: 100%;
+    word-break: break-word;
+  }
+}

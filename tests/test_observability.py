@@ -149,5 +149,109 @@ class HealthAndMetricsEndpointTests(unittest.TestCase):
         self.assertIn("# TYPE tasks_total counter", metrics_text)
 
 
+class Phase8ServerPolishTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self._tmp.name, "p8.db")
+        self.server = create_server(host="127.0.0.1", port=0, db_path=self.db_path)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+        self._tmp.cleanup()
+
+    def _req(self, path: str, method: str = "GET", body: bytes | None = None, headers: dict[str, str] | None = None):
+        hdrs = dict(headers or {})
+        if body is not None and "Content-Type" not in hdrs:
+            hdrs["Content-Type"] = "application/json"
+        req = urllib.request.Request(f"{self.base}{path}", data=body, headers=hdrs, method=method)
+        try:
+            with self.opener.open(req, timeout=5) as resp:
+                return resp.status, dict(resp.headers), resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            return exc.code, dict(exc.headers), exc.read().decode("utf-8", errors="replace")
+
+    def test_metrics_access_control_proxy_aware_and_token(self) -> None:
+        # 1) METRICS_TOKEN unset: loopback OK, proxied public IP -> 404
+        with mock.patch.dict(os.environ, {"METRICS_TOKEN": "", "TRUSTED_PROXY_COUNT": "1"}, clear=False):
+            st_ok, hdrs, _ = self._req("/metrics")
+            self.assertEqual(st_ok, 200)
+            self.assertTrue(hdrs.get("x-request-id") or hdrs.get("X-Request-ID"))
+
+            st_pub, _, _ = self._req("/metrics", headers={"X-Forwarded-For": "203.0.113.5"})
+            self.assertEqual(st_pub, 404)
+
+            # /health remains public
+            st_h, _, _ = self._req("/health", headers={"X-Forwarded-For": "203.0.113.5"})
+            self.assertEqual(st_h, 200)
+
+        # 2) METRICS_TOKEN set: missing -> 401, wrong -> 403, valid -> 200
+        with mock.patch.dict(os.environ, {"METRICS_TOKEN": "tok_metrics_123", "TRUSTED_PROXY_COUNT": "1"}, clear=False):
+            st_401, _, _ = self._req("/metrics")
+            self.assertEqual(st_401, 401)
+            st_403, _, _ = self._req("/metrics", headers={"Authorization": "Bearer wrong"})
+            self.assertEqual(st_403, 403)
+            st_200, _, body = self._req("/metrics", headers={"Authorization": "Bearer tok_metrics_123"})
+            self.assertEqual(st_200, 200)
+            self.assertIn("http_requests_total", body)
+
+    def test_request_id_log_and_session_ref_hashing(self) -> None:
+        from app.logging_config import JsonFormatter, request_id_var, session_ref
+
+        ref = session_ref("raw_session_secret_abc")
+        self.assertEqual(len(ref), 12)
+        self.assertNotIn("raw_session", ref)
+
+        tok = request_id_var.set("req1234567890ab")
+        try:
+            rec = logging.LogRecord("test", logging.INFO, __file__, 1, "hello", (), None)
+            parsed = json.loads(JsonFormatter().format(rec))
+            self.assertEqual(parsed["request_id"], "req1234567890ab")
+        finally:
+            request_id_var.reset(tok)
+
+    def test_rate_limit_retry_after_header(self) -> None:
+        from app.server import (
+            _RATE_LIMIT_LOCK,
+            _RATE_LIMITS,
+            _check_rate_limit_with_retry,
+        )
+
+        with _RATE_LIMIT_LOCK:
+            _RATE_LIMITS.clear()
+        with mock.patch("app.server.RATE_LIMIT_MAX_REQUESTS", 1):
+            st1, _, _ = self._req("/api/tools")
+            self.assertEqual(st1, 200)
+            st2, hdrs2, _ = self._req("/api/tools")
+            self.assertEqual(st2, 429)
+            ra = hdrs2.get("Retry-After") or hdrs2.get("retry-after")
+            self.assertIsNotNone(ra)
+            self.assertGreaterEqual(int(str(ra)), 1)
+        allowed, ra_s = _check_rate_limit_with_retry("unit-key-ra", max_requests=1)
+        self.assertTrue(allowed)
+        self.assertEqual(ra_s, 0)
+
+    def test_early_return_and_bodyless_drain_200x_repro(self) -> None:
+        from app.server import _RATE_LIMIT_LOCK, _RATE_LIMITS
+
+        with _RATE_LIMIT_LOCK:
+            _RATE_LIMITS.clear()
+        with mock.patch("app.server.RATE_LIMIT_MAX_REQUESTS", 500):
+            for _ in range(200):
+                st, _, _ = self._req(
+                    "/api/nonexistent-route",
+                    method="POST",
+                    body=b'{"small":"payload"}',
+                )
+                self.assertEqual(st, 404)
+            st_del, _, _ = self._req("/api/session", method="DELETE", body=b'{"extra":1}')
+            self.assertEqual(st_del, 200)
+
+
 if __name__ == "__main__":
     unittest.main()

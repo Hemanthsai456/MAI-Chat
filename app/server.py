@@ -24,9 +24,11 @@ Endpoints:
 from __future__ import annotations
 
 import asyncio
+import hmac
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -49,7 +51,12 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .database import Database
 from .intent import IntentError, parse_intent, route_thread_message
 from .llm import purge_session_llm_state, purge_thread_llm_state
-from .logging_config import configure_logging, redact_secrets
+from .logging_config import (
+    configure_logging,
+    redact_secrets,
+    request_id_var,
+    session_ref,
+)
 from .metrics import metrics
 from .registry import list_tools
 from .runner import log_sandbox_platform_status
@@ -77,6 +84,7 @@ STATIC_ROUTES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/static/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/static/logic.js": ("logic.js", "application/javascript; charset=utf-8"),
     "/static/style.css": ("style.css", "text/css; charset=utf-8"),
 }
 MAX_BODY_BYTES = 8192
@@ -127,11 +135,11 @@ def _prune_bucket(bucket: dict[str, list[float]], now: float, window_s: float = 
             del bucket[key]
 
 
-def _check_rate_limit_keyed(
+def _check_rate_limit_with_retry(
     key: str,
     status_poll: bool = False,
     max_requests: int | None = None,
-) -> bool:
+) -> tuple[bool, int]:
     global _RATE_LIMIT_CALLS
     now = time.time()
     bucket = _STATUS_RATE_LIMITS if status_poll else _RATE_LIMITS
@@ -157,10 +165,20 @@ def _check_rate_limit_keyed(
             fresh = []
 
         if len(fresh) >= limit:
-            return False
+            retry_after = max(1, int(math.ceil(RATE_LIMIT_WINDOW_S - (now - fresh[0]))))
+            return False, retry_after
         fresh.append(now)
         bucket[key] = fresh
-        return True
+        return True, 0
+
+
+def _check_rate_limit_keyed(
+    key: str,
+    status_poll: bool = False,
+    max_requests: int | None = None,
+) -> bool:
+    allowed, _ = _check_rate_limit_with_retry(key, status_poll=status_poll, max_requests=max_requests)
+    return allowed
 
 
 def _check_rate_limit(client_ip: str, status_poll: bool = False) -> bool:
@@ -417,10 +435,13 @@ def create_app(manager: TaskManager) -> FastAPI:
 
     @app.exception_handler(_BodyValidationError)
     async def _handle_body_error(_request: Request, exc: _BodyValidationError) -> UTF8JSONResponse:
-        return UTF8JSONResponse({"error": exc.message}, status_code=exc.status_code)
+        headers = {"Retry-After": "60"} if exc.status_code == 429 else None
+        return UTF8JSONResponse({"error": exc.message}, status_code=exc.status_code, headers=headers)
 
     @app.exception_handler(StarletteHTTPException)
-    async def _handle_http_exception(_request: Request, exc: StarletteHTTPException) -> UTF8JSONResponse:
+    async def _handle_http_exception(request: Request, exc: StarletteHTTPException) -> UTF8JSONResponse:
+        if exc.status_code in (404, 405) and request.method in ("POST", "DELETE"):
+            await _drain_request_body(request)
         if exc.status_code == 404:
             return UTF8JSONResponse({"error": "not found"}, status_code=404)
         if exc.status_code == 405:
@@ -440,11 +461,20 @@ def create_app(manager: TaskManager) -> FastAPI:
     @app.middleware("http")
     async def _security_ratelimit_and_logging(request: Request, call_next: Any) -> Response:
         start = time.monotonic()
+        req_id = uuid.uuid4().hex[:16]
+        rid_tok = request_id_var.set(req_id)
+        try:
+            return await _process_request(request, call_next, start, req_id)
+        finally:
+            request_id_var.reset(rid_tok)
+
+    async def _process_request(request: Request, call_next: Any, start: float, req_id: str) -> Response:
         path = request.url.path
         client_ip = _resolve_client_ip(request)
         scheme = _resolve_scheme(request)
         request.state.client_ip = client_ip
         request.state.scheme = scheme
+        request.state.request_id = req_id
 
         # Opportunistic expired-session cleanup at most every 10 minutes
         if path.startswith("/api/") and (start - last_cleanup[0]) >= _CLEANUP_INTERVAL_S:
@@ -484,24 +514,28 @@ def create_app(manager: TaskManager) -> FastAPI:
                 and parts[1] in ("tasks", "threads")
             )
             allowed = True
+            retry_after_s = 0
             if is_api and had_valid_session:
                 sid = request.state.session_id
-                allowed = _check_rate_limit_keyed(f"session:{sid}", status_poll=is_status_poll)
+                allowed, retry_after_s = _check_rate_limit_with_retry(
+                    f"session:{sid}", status_poll=is_status_poll
+                )
                 if allowed:
                     backstop = IP_BACKSTOP_STATUS_MAX_REQUESTS if is_status_poll else IP_BACKSTOP_MAX_REQUESTS
-                    allowed = _check_rate_limit_keyed(
+                    allowed, retry_after_s = _check_rate_limit_with_retry(
                         f"ip:{client_ip}",
                         status_poll=is_status_poll,
                         max_requests=backstop,
                     )
             else:
-                allowed = _check_rate_limit_keyed(client_ip, status_poll=is_status_poll)
+                allowed, retry_after_s = _check_rate_limit_with_retry(client_ip, status_poll=is_status_poll)
 
             if not allowed:
                 await _drain_request_body(request)
                 resp: Response = UTF8JSONResponse(
                     {"error": "Rate limit exceeded. Please wait a moment."},
                     status_code=429,
+                    headers={"Retry-After": str(retry_after_s)},
                 )
                 if new_cookie_token is not None:
                     resp.headers["Set-Cookie"] = build_session_cookie(
@@ -509,19 +543,20 @@ def create_app(manager: TaskManager) -> FastAPI:
                         max_age=get_session_ttl_seconds(),
                         secure=(scheme == "https"),
                     )
+                resp.headers["X-Request-ID"] = req_id
                 _apply_security_headers(resp, path)
                 duration = round(time.monotonic() - start, 4)
                 metrics.inc("http_requests_total", method=request.method, status_class="4xx")
-                log.info(
-                    "http_request",
-                    extra={
-                        "method": request.method,
-                        "path": redact_secrets(path),
-                        "status": 429,
-                        "duration": duration,
-                        "client_ip": client_ip,
-                    },
-                )
+                extra_429: dict[str, Any] = {
+                    "method": request.method,
+                    "path": redact_secrets(path),
+                    "status": 429,
+                    "duration": duration,
+                    "client_ip": client_ip,
+                }
+                if is_api and getattr(request.state, "session_id", None):
+                    extra_429["session_ref"] = session_ref(request.state.session_id)
+                log.info("http_request", extra=extra_429)
                 return resp
 
         # CSRF Origin check on state-changing /api/ requests
@@ -534,6 +569,7 @@ def create_app(manager: TaskManager) -> FastAPI:
                     max_age=get_session_ttl_seconds(),
                     secure=(scheme == "https"),
                 )
+            csrf_resp.headers["X-Request-ID"] = req_id
             _apply_security_headers(csrf_resp, path)
             duration = round(time.monotonic() - start, 4)
             metrics.inc("http_requests_total", method=request.method, status_class="4xx")
@@ -562,20 +598,21 @@ def create_app(manager: TaskManager) -> FastAPI:
                 secure=(scheme == "https"),
             )
 
+        response.headers["X-Request-ID"] = req_id
         _apply_security_headers(response, path)
         duration = round(time.monotonic() - start, 4)
         status_class = f"{response.status_code // 100}xx"
         metrics.inc("http_requests_total", method=request.method, status_class=status_class)
-        log.info(
-            "http_request",
-            extra={
-                "method": request.method,
-                "path": redact_secrets(path),
-                "status": response.status_code,
-                "duration": duration,
-                "client_ip": client_ip,
-            },
-        )
+        req_extra: dict[str, Any] = {
+            "method": request.method,
+            "path": redact_secrets(path),
+            "status": response.status_code,
+            "duration": duration,
+            "client_ip": client_ip,
+        }
+        if is_api and getattr(request.state, "session_id", None):
+            req_extra["session_ref"] = session_ref(request.state.session_id)
+        log.info("http_request", extra=req_extra)
         return response
 
     @app.get("/health")
@@ -600,7 +637,20 @@ def create_app(manager: TaskManager) -> FastAPI:
         )
 
     @app.get("/metrics")
-    def prometheus_metrics() -> Response:
+    def prometheus_metrics(request: Request) -> Response:
+        expected_token = os.environ.get("METRICS_TOKEN", "").strip()
+        if expected_token:
+            auth_hdr = request.headers.get("authorization") or ""
+            if not auth_hdr.lower().startswith("bearer "):
+                return UTF8JSONResponse({"error": "missing metrics token"}, status_code=401)
+            supplied = auth_hdr[7:].strip()
+            if not hmac.compare_digest(supplied, expected_token):
+                return UTF8JSONResponse({"error": "invalid metrics token"}, status_code=403)
+        else:
+            client_ip = getattr(request.state, "client_ip", "")
+            if client_ip not in ("127.0.0.1", "::1"):
+                return UTF8JSONResponse({"error": "not found"}, status_code=404)
+
         body = metrics.render_prometheus().encode("utf-8")
         return Response(
             content=body,
@@ -786,7 +836,7 @@ def create_app(manager: TaskManager) -> FastAPI:
         try:
             task = manager.submit(prompt.strip(), intent, session_id=session_id)
         except (SessionCrawlLimitError, QueueFullError) as exc:
-            return UTF8JSONResponse({"error": str(exc)}, status_code=429)
+            return UTF8JSONResponse({"error": str(exc)}, status_code=429, headers={"Retry-After": "5"})
 
         plan_dict = intent.plan.to_dict() if intent.plan else None
         return UTF8JSONResponse(
@@ -824,6 +874,7 @@ def create_app(manager: TaskManager) -> FastAPI:
             return UTF8JSONResponse(
                 {"error": "Thread limit reached. Delete an old thread."},
                 status_code=429,
+                headers={"Retry-After": "5"},
             )
         client_ip = getattr(request.state, "client_ip", "127.0.0.1")
         _ensure_session_for_write(manager, session_id, client_ip)
@@ -1000,10 +1051,12 @@ def create_app(manager: TaskManager) -> FastAPI:
         return UTF8JSONResponse({"error": "not found"}, status_code=404)
 
     @app.post("/api/tasks/{task_id}/cancel")
-    def api_cancel_task(
+    async def api_cancel_task(
+        request: Request,
         task_id: str,
         session_id: Annotated[str, Depends(_require_session_id)],
     ) -> UTF8JSONResponse:
+        await _drain_request_body(request)
         if not TASK_ID_RE.match(task_id):
             return UTF8JSONResponse({"error": "invalid task id format"}, status_code=400)
         cancelled_task = manager.cancel(task_id, session_id=session_id)
@@ -1012,10 +1065,12 @@ def create_app(manager: TaskManager) -> FastAPI:
         return UTF8JSONResponse(manager.view(cancelled_task), status_code=200)
 
     @app.delete("/api/threads/{thread_id}")
-    def api_delete_thread(
+    async def api_delete_thread(
+        request: Request,
         thread_id: str,
         session_id: Annotated[str, Depends(_require_session_id)],
     ) -> UTF8JSONResponse:
+        await _drain_request_body(request)
         if not THREAD_ID_RE.match(thread_id):
             return UTF8JSONResponse({"error": "invalid thread id format"}, status_code=400)
         thread = manager.db.get_thread(thread_id, session_id=session_id)
@@ -1044,10 +1099,11 @@ def create_app(manager: TaskManager) -> FastAPI:
         return UTF8JSONResponse({"error": "thread not found"}, status_code=404)
 
     @app.delete("/api/session")
-    def api_delete_session(
+    async def api_delete_session(
         request: Request,
         session_id: Annotated[str, Depends(_require_session_id)],
     ) -> UTF8JSONResponse:
+        await _drain_request_body(request)
         manager.cancel_session_tasks(session_id)
         manager.db.delete_session(session_id)
         purge_session_llm_state(session_id)

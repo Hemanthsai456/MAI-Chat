@@ -1,6 +1,8 @@
 """Structured JSON logging configuration for MAI-Chat."""
 from __future__ import annotations
 
+import contextvars
+import hashlib
 import json
 import logging
 import os
@@ -8,6 +10,15 @@ import re
 import sys
 from datetime import datetime, timezone
 from typing import Any
+
+request_id_var: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default="")
+
+
+def session_ref(session_id: str | None) -> str:
+    """Return a short non-reversible hash prefix of session_id for safe log correlation."""
+    if not session_id:
+        return ""
+    return hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:12]
 
 _USERINFO_RE = re.compile(r"(https?://)([^:/@\s]+):([^@/\s]+)@")
 
@@ -77,6 +88,9 @@ class JsonFormatter(logging.Formatter):
             "logger": record.name,
             "msg": redact_secrets(record.getMessage()),
         }
+        rid = request_id_var.get()
+        if rid and "request_id" not in record.__dict__:
+            payload["request_id"] = rid
         for key, value in record.__dict__.items():
             if key in _STANDARD_RECORD_ATTRS or key.startswith("_"):
                 continue

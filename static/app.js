@@ -19,6 +19,9 @@
   const sidebarOverlay = document.getElementById("sidebarOverlay");
   const newThreadBtn = document.getElementById("newThreadBtn");
   const threadsList = document.getElementById("threadsList");
+  const wakeBanner = document.getElementById("wakeBanner");
+  const clearMyDataBtn = document.getElementById("clearMyDataBtn");
+  const L = window.MAIChatLogic;
 
   const POLL_MS = 1000;
   const MAX_POLL_FAILURES = 12;
@@ -85,17 +88,32 @@
 
   // API helper
   async function api(path, options) {
+    const opts = options ? { ...options } : {};
+    const timeoutMs = opts.timeoutMs;
+    delete opts.timeoutMs;
+
+    let controller = null;
+    let timer = null;
+    if (timeoutMs && typeof AbortController !== "undefined" && !opts.signal) {
+      controller = new AbortController();
+      opts.signal = controller.signal;
+      timer = setTimeout(() => controller.abort(), timeoutMs);
+    }
+
     try {
-      const response = await fetch(path, options);
+      const response = await fetch(path, opts);
       let data = {};
       try {
         data = await response.json();
       } catch (_) {
         data = {};
       }
-      return { ok: response.ok, status: response.status, data };
+      const retryAfter = response.headers ? response.headers.get("Retry-After") : null;
+      return { ok: response.ok, status: response.status, data, retryAfter };
     } catch (err) {
-      return { ok: false, status: 0, data: { error: err.message || "Network error" } };
+      return { ok: false, status: 0, data: { error: err.message || "Network error" }, retryAfter: null };
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
@@ -168,21 +186,157 @@
     }
   }
 
-  function renderDirectAnswer(container, intel) {
+  function setWakeBanner(message, kind) {
+    if (!wakeBanner) return;
+    if (!message) {
+      wakeBanner.textContent = "";
+      wakeBanner.className = "wake-banner hidden";
+      return;
+    }
+    wakeBanner.textContent = message;
+    wakeBanner.className = `wake-banner ${kind || "info"}`;
+  }
+
+  function renderDirectAnswer(container, intel, result, taskId) {
     if (!intel || !intel.direct_answer) return;
+    const res = result || {};
+    const sources = Array.isArray(intel.sources) ? intel.sources : Array.isArray(res.sources) ? res.sources : [];
+    const answerMode = intel.answer_mode || res.answer_mode || (intel.generator === "llm" ? "llm" : "extractive");
+    const answerNote = intel.answer_note || res.answer_note || "";
+    const provider = intel.provider || res.provider || "";
+    const model = intel.model || res.model || "";
+
     const card = make("div", "intel-card direct-answer");
     const header = make("div", "intel-header");
     const title = make("h4", "intel-title", "Direct Answer");
     header.appendChild(title);
 
-    const pillText = intel.generator === "llm" ? `AI Synthesis (${intel.model || "LLM"})` : "Deterministic Grounded";
-    const pill = make("span", "intel-pill grounded", pillText);
+    const pill = make("span", `intel-pill grounded mode-${answerMode}`, L.getAnswerModeBadge(answerMode));
+    if (provider || model) {
+      pill.title = [provider, model].filter(Boolean).join(" / ");
+    }
     header.appendChild(pill);
     card.appendChild(header);
 
-    const p = make("p", "direct-answer-text", intel.direct_answer);
+    const validIds = sources.map((s) => s.id);
+    const segments = L.parseCitationSegments(intel.direct_answer, validIds);
+    const p = make("p", "direct-answer-text");
+    for (const seg of segments) {
+      if (seg.type === "cite") {
+        const anchorId = L.makeSourceAnchorId(taskId, seg.id);
+        const btn = make("button", "cite-marker", seg.raw);
+        btn.type = "button";
+        btn.setAttribute("aria-label", `Jump to source ${seg.id}`);
+        btn.addEventListener("click", () => {
+          const target = document.getElementById(anchorId);
+          if (target) {
+            target.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            target.classList.add("source-highlight");
+            setTimeout(() => target.classList.remove("source-highlight"), 1600);
+          }
+        });
+        p.appendChild(btn);
+      } else {
+        p.appendChild(document.createTextNode(seg.text));
+      }
+    }
     card.appendChild(p);
+
+    if (answerNote) {
+      card.appendChild(make("p", "answer-note", answerNote));
+    }
+
+    if (sources.length > 0) {
+      const srcWrap = make("div", "sources-wrap");
+      srcWrap.appendChild(make("div", "sources-heading", "Sources"));
+      const ol = make("ol", "sources-list");
+      for (const s of sources) {
+        const li = make("li", "source-item");
+        li.id = L.makeSourceAnchorId(taskId, s.id);
+
+        const numSpan = make("span", "source-num", `[${s.id}]`);
+        const info = make("div", "source-info");
+        const topRow = make("div", "source-top");
+
+        const safeUrl = L.safeHttpUrl(s.url);
+        const labelText = s.title || L.safeHostFromUrl(s.url) || s.url || `Source ${s.id}`;
+        if (safeUrl) {
+          const link = make("a", "source-link", labelText);
+          link.href = safeUrl;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          topRow.appendChild(link);
+        } else {
+          topRow.appendChild(make("span", "source-plain", labelText));
+        }
+
+        const origin = s.origin === "external" ? "external" : "primary";
+        topRow.appendChild(make("span", `origin-badge ${origin}`, origin));
+        info.appendChild(topRow);
+
+        const metaParts = [];
+        const host = L.safeHostFromUrl(s.url);
+        if (host) metaParts.push(host);
+        if (s.heading) metaParts.push(s.heading);
+        if (metaParts.length > 0) {
+          info.appendChild(make("div", "source-meta", metaParts.join(" · ")));
+        }
+
+        li.append(numSpan, info);
+        ol.appendChild(li);
+      }
+      srcWrap.appendChild(ol);
+      card.appendChild(srcWrap);
+    }
+
     container.appendChild(card);
+  }
+
+  function renderScopeSummary(container, crawlSummary, result) {
+    if (!crawlSummary && !(result && (result.partial || (result.pages && result.pages.length)))) return;
+    const model = L.buildScopeSummaryModel(crawlSummary, result);
+    const details = make("details", "scope-details");
+    const summaryEl = make("summary", "scope-summary-toggle", "Crawl scope & stats");
+    details.appendChild(summaryEl);
+
+    const body = make("div", "scope-body");
+    body.appendChild(make("div", "scope-row", `Pages fetched: ${model.pagesFetched}`));
+
+    if (model.hosts.length > 0) {
+      const hostsRow = make("div", "scope-row scope-hosts");
+      hostsRow.appendChild(make("span", "scope-label", "Hosts: "));
+      for (const h of model.hosts) {
+        const chip = make("span", "scope-host-chip");
+        chip.appendChild(document.createTextNode(h.host));
+        chip.appendChild(document.createTextNode(" "));
+        chip.appendChild(make("span", `origin-badge ${h.origin}`, h.origin));
+        hostsRow.appendChild(chip);
+      }
+      body.appendChild(hostsRow);
+    }
+
+    if (model.skipped.length > 0) {
+      const skipText = model.skipped.map((s) => `${s.reason}: ${s.count}`).join(", ");
+      body.appendChild(make("div", "scope-row", `Skipped: ${skipText}`));
+    }
+
+    if (model.partial) {
+      const pText = model.partialReason ? `Partial crawl: yes (${model.partialReason})` : "Partial crawl: yes";
+      body.appendChild(make("div", "scope-row scope-partial", pText));
+    }
+
+    if (model.jsSuspected > 0) {
+      body.appendChild(
+        make(
+          "div",
+          "scope-row scope-js-note",
+          `JavaScript note: ${model.jsSuspected} page(s) may need JavaScript, which this tool does not run.`
+        )
+      );
+    }
+
+    details.appendChild(body);
+    container.appendChild(details);
   }
 
   function renderWebsiteOverview(container, overview) {
@@ -388,7 +542,7 @@
     const intel = result.intelligence || null;
     if (intel) {
       const intelSection = make("div", "intel-section");
-      renderDirectAnswer(intelSection, intel);
+      renderDirectAnswer(intelSection, intel, result, task.id);
       if (!isFollowup) {
         renderWebsiteOverview(intelSection, intel.website_overview || result.overview);
       }
@@ -398,7 +552,7 @@
       bubble.appendChild(intelSection);
     } else if (result.answer) {
       const intelSection = make("div", "intel-section");
-      renderDirectAnswer(intelSection, { direct_answer: result.answer, generator: "deterministic" });
+      renderDirectAnswer(intelSection, { direct_answer: result.answer, generator: "deterministic" }, result, task.id);
       if (!isFollowup) {
         renderWebsiteOverview(intelSection, result.overview);
       }
@@ -406,6 +560,10 @@
       renderContextualFindings(intelSection, result.findings);
       renderEvidence(intelSection, result.evidence);
       bubble.appendChild(intelSection);
+    }
+
+    if (!isFollowup) {
+      renderScopeSummary(bubble, result.crawl_summary || task.crawl_summary, result);
     }
 
     // Verified Extractive Summary (suppressed on followups or when identical to direct answer)
@@ -499,8 +657,8 @@
     const row = make("div", "msg bot");
     const bubble = make("div", "bubble welcome-bubble");
     const header = make("div", "welcome-header");
-    header.appendChild(make("h2", "", "Natural Language to Verified CLI Execution"));
-    header.appendChild(make("p", "", "Every request is converted into a validated execution plan, launched as an approved CLI subprocess with shell=False, and results are verified before being returned."));
+    header.appendChild(make("h2", "", "Ask Questions About Any Public Website"));
+    header.appendChild(make("p", "", "Paste a website URL to crawl its public pages, inspect what was read, and ask follow-up questions with grounded source citations."));
     bubble.appendChild(header);
 
     const quickPrompts = make("div", "quick-prompts");
@@ -596,8 +754,36 @@
   }
 
   async function loadThreads(preferredId) {
-    const res = await api("/api/threads");
-    if (!res.ok) {
+    let res = null;
+    const maxAttempts = L.WAKE_RETRY_DELAYS_MS.length + 1;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      let slowTimer = setTimeout(() => {
+        setWakeBanner("Waking up the server… retrying automatically.", "info");
+      }, 3000);
+
+      res = await api("/api/threads", { timeoutMs: L.WAKE_ATTEMPT_TIMEOUT_MS });
+      clearTimeout(slowTimer);
+
+      if (res.ok) {
+        setWakeBanner("", "");
+        break;
+      }
+
+      const transient = res.status === 0 || res.status === 502 || res.status === 503;
+      const delayMs = L.getWakeRetryDelayMs(attempt);
+      if (!transient || delayMs === null) {
+        break;
+      }
+      setWakeBanner("Waking up the server… retrying automatically.", "info");
+      await sleep(delayMs);
+    }
+
+    if (!res || !res.ok) {
+      const transient = !res || res.status === 0 || res.status === 502 || res.status === 503;
+      if (transient) {
+        setWakeBanner("Server is still starting up. Please refresh in a moment.", "warning");
+      }
       threadsList.replaceChildren();
       const errDiv = make("div", "threads-empty", "Could not load threads. ");
       const retryBtn = make("button", "btn-ghost small", "Retry");
@@ -698,6 +884,7 @@
         activeThreadId = null;
         activeThreadData = null;
         renderWelcomeMessage();
+        chat.prepend(make("div", "banner warning", L.formatErrorHint(404, res.data, res.retryAfter)));
         return;
       }
       chat.appendChild(make("div", "banner error", "Failed to load thread messages."));
@@ -767,10 +954,25 @@
       return;
     }
 
+    if (postRes.status === 404) {
+      sendBtn.disabled = false;
+      localStorage.removeItem("mai.activeThread");
+      activeThreadId = null;
+      activeThreadData = null;
+      const bubble = createAssistantBubbleRaw();
+      bubble.appendChild(make("div", "banner warning", L.formatErrorHint(404, postRes.data, postRes.retryAfter)));
+      scrollToEnd();
+      loadThreads();
+      return;
+    }
+
     if (!postRes.ok) {
       sendBtn.disabled = false;
       const bubble = createAssistantBubbleRaw();
-      const errText = postRes.data.error || "The request could not be accepted.";
+      const errText =
+        postRes.status === 429
+          ? L.formatErrorHint(429, postRes.data, postRes.retryAfter)
+          : postRes.data.error || "The request could not be accepted.";
       bubble.appendChild(make("div", "banner error", errText));
       scrollToEnd();
       return;
@@ -823,6 +1025,13 @@
       let taskData;
       try {
         const pollRes = await api(`/api/tasks/${taskId}`);
+        if (pollRes.status === 404) {
+          banner.className = "banner warning";
+          banner.textContent = L.formatErrorHint(404, pollRes.data, pollRes.retryAfter);
+          localStorage.removeItem("mai.activeThread");
+          sendBtn.disabled = false;
+          return;
+        }
         if (!pollRes.ok) throw new Error("Status check failed");
         taskData = pollRes.data;
         failures = 0;
@@ -980,6 +1189,40 @@
       }
     }
   });
+
+  // Clear My Data
+  async function clearMyData() {
+    if (!window.confirm("Delete all your saved threads, crawl data, and session cookie from this browser?")) {
+      return;
+    }
+    if (clearMyDataBtn) clearMyDataBtn.disabled = true;
+    try {
+      const res = await api("/api/session", { method: "DELETE" });
+      if (!res.ok) {
+        setWakeBanner("Could not clear session data. Please try again.", "warning");
+        return;
+      }
+      localStorage.removeItem("mai.activeThread");
+      activeThreadId = null;
+      activeThreadData = null;
+      closeDrawer();
+      chat.replaceChildren();
+      renderWelcomeMessage();
+      setWakeBanner("Your session data has been cleared.", "info");
+      setTimeout(() => setWakeBanner("", ""), 4000);
+      await loadThreads();
+    } finally {
+      if (clearMyDataBtn) clearMyDataBtn.disabled = false;
+    }
+  }
+
+  if (clearMyDataBtn) {
+    clearMyDataBtn.addEventListener("click", () => {
+      clearMyData().catch(() => {
+        setWakeBanner("Could not clear session data. Please try again.", "warning");
+      });
+    });
+  }
 
   // Initialization
   initTheme();

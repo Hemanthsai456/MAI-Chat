@@ -1,6 +1,6 @@
 # MAI-Chat — CLI-Driven AI Execution Platform
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/)
 [![License: Custom](https://img.shields.io/badge/license-Custom%20(All%20Rights%20Reserved)-lightgrey.svg)](LICENSE)
 [![Security: Defense-in-Depth](https://img.shields.io/badge/security-Anti--SSRF%20%7C%20IP--Pinned%20%7C%20RFC%209309-red.svg)](docs/SECURITY.md)
 
@@ -265,6 +265,7 @@ Detailed threat models and defense-in-depth controls are documented in [docs/SEC
 | `MAX_CRAWLS_PER_SESSION_PER_HOUR` | `10` | Maximum crawls per session per hour. |
 | `MAX_NEW_SESSIONS_PER_IP_PER_HOUR` | `30` | Maximum new persisted sessions created per IP per hour. |
 | `ALLOWED_ORIGINS` | *unset* | Optional comma-separated allowed `Origin` values for CSRF checks. |
+| `METRICS_TOKEN` | *unset* | Optional Bearer token for `GET /metrics` (`401`/`403` on auth failure). When unset, `/metrics` returns `404` for non-loopback proxy-aware client IPs. |
 | `MAI_TASK_TIMEOUT_S` | `90` | Fallback wall-clock timeout per tool subprocess in seconds. |
 | `MAI_CRAWL_TIMEOUT_S` | `120` | Wall-clock timeout for `site-crawler` subprocess in seconds (`10..300`). |
 | `MAI_CRAWL_WALL_DEADLINE_S` | `100` | Internal crawler wall-clock deadline in seconds (`10..280`). |
