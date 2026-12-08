@@ -281,6 +281,16 @@ def build_message(
         msg["entities"] = intelligence.get("entities")
         msg["findings"] = intelligence.get("contextual_findings")
         msg["evidence"] = intelligence.get("evidence")
+        if "sources" in intelligence:
+            msg["sources"] = intelligence.get("sources")
+        if "answer_mode" in intelligence:
+            msg["answer_mode"] = intelligence.get("answer_mode")
+        if "answer_note" in intelligence:
+            msg["answer_note"] = intelligence.get("answer_note")
+        if "provider" in intelligence:
+            msg["provider"] = intelligence.get("provider")
+        if "model" in intelligence:
+            msg["model"] = intelligence.get("model")
     return msg
 
 

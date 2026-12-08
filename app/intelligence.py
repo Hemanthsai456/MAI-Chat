@@ -25,6 +25,8 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+from .retrieval import tokenize_query
+
 log = logging.getLogger("buildsprint.intelligence")
 
 CONF_SUPPORTED = "supported"
@@ -40,13 +42,21 @@ LLM_TIMEOUT_S = 10.0
 MAX_RESPONSE_BYTES = 32_768
 
 
-def generate_intelligence(question: str, doc: dict[str, Any], is_followup: bool = False) -> dict[str, Any]:
+def generate_intelligence(
+    question: str,
+    doc: dict[str, Any],
+    is_followup: bool = False,
+    chunks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Generate structured website intelligence grounded strictly in validated crawler output.
 
     Attempts optional LLM interpretation if configured; gracefully falls back to
     deterministic offline analysis if unconfigured or on any failure.
     """
     clean_question = (question or "").strip()
+    if chunks is not None:
+        return _generate_chunk_extractive_intelligence(clean_question, doc, chunks, is_followup=is_followup)
+
     pages = doc.get("pages") or []
 
     # If crawl produced no pages, return honest insufficient-evidence response
@@ -64,6 +74,135 @@ def generate_intelligence(question: str, doc: dict[str, Any], is_followup: bool 
 
     # Deterministic evidence-grounded fallback
     return _generate_deterministic_intelligence(clean_question, doc, is_followup=is_followup)
+
+
+def _generate_chunk_extractive_intelligence(
+    question: str,
+    doc: dict[str, Any],
+    chunks: list[dict[str, Any]],
+    *,
+    is_followup: bool = True,
+) -> dict[str, Any]:
+    """Assemble an offline extractive answer with numbered [n] citations from retrieved chunks."""
+    host = doc.get("host") or "target website"
+    if not chunks:
+        return {
+            "direct_answer": "The crawled pages do not appear to contain information answering that question.",
+            "website_overview": {
+                "represents": f"Question Target: {question}",
+                "purpose": f"Scope: Grounded query against stored crawl of {host}.",
+                "categories": [],
+                "relevance": "No matching content was found in the crawled pages.",
+                "relevance_status": "not_relevant",
+            },
+            "entities": [],
+            "contextual_findings": {
+                "findings": [f"No stored crawl chunks matched '{question}'."],
+                "relationships": [],
+                "answers_question": "No matching content found in the crawled pages.",
+                "limitations": ["No relevant chunks were retrieved for this query."],
+                "unsupported_conclusions": [],
+            },
+            "evidence": [],
+            "sources": [],
+            "answer_mode": "not_found",
+            "answer_note": "No matching content was found in the crawled pages.",
+            "provider": None,
+            "model": None,
+            "generator": "deterministic",
+        }
+
+    terms = tokenize_query(question)
+    all_sources = [
+        {
+            "id": idx,
+            "url": str(ch.get("url") or ""),
+            "title": str(ch.get("title") or ""),
+            "heading": str(ch.get("heading_path") or ""),
+            "origin": str(ch.get("origin") or "primary"),
+        }
+        for idx, ch in enumerate(chunks, 1)
+    ]
+
+    # Score individual sentences across retrieved chunks
+    scored_sents: list[tuple[float, int, str]] = []
+    seen_sents: set[str] = set()
+    for idx, ch in enumerate(chunks, 1):
+        origin_bonus = 0.5 if ch.get("origin", "primary") == "primary" else 0.0
+        for raw_sent in re.split(r"(?<=[.!?])\s+|\n+", str(ch.get("text") or "")):
+            sent = " ".join(raw_sent.split()).strip()
+            if len(sent) < 25 or len(sent) > 360:
+                continue
+            key = sent.lower()
+            if key in seen_sents:
+                continue
+            seen_sents.add(key)
+            low = key
+            hits = sum(1 for t in terms if t in low)
+            if hits > 0 or not terms:
+                scored_sents.append((hits + origin_bonus, idx, sent))
+
+    scored_sents.sort(key=lambda x: (-x[0], x[1]))
+    chosen = scored_sents[:3]
+
+    if chosen:
+        answer_parts = [f"{sent} [{src_id}]" for _, src_id, sent in chosen]
+        direct_answer = " ".join(answer_parts)
+        cited_ids = []
+        for _, src_id, _ in chosen:
+            if src_id not in cited_ids:
+                cited_ids.append(src_id)
+        sources = [all_sources[i - 1] for i in cited_ids]
+        evidence = [
+            {
+                "claim": sent,
+                "source_url": all_sources[src_id - 1]["url"],
+                "supporting_text": sent[:220],
+                "confidence": CONF_SUPPORTED if score >= 2 else CONF_PARTIAL,
+            }
+            for score, src_id, sent in chosen
+        ]
+    else:
+        ch0 = chunks[0]
+        snippet = " ".join(str(ch0.get("text") or "").split())[:260]
+        direct_answer = f"{snippet} [1]"
+        sources = [all_sources[0]]
+        evidence = [
+            {
+                "claim": f"Retrieved content from {all_sources[0]['url']}",
+                "source_url": all_sources[0]["url"],
+                "supporting_text": snippet[:220],
+                "confidence": CONF_PARTIAL,
+            }
+        ]
+
+    return {
+        "direct_answer": direct_answer,
+        "website_overview": {
+            "represents": f"Question Target: {question}",
+            "purpose": f"Scope: Grounded query against stored crawl of {host}.",
+            "categories": [],
+            "relevance": f"Retrieved {len(chunks)} relevant chunk(s) from stored crawl of {host}.",
+            "relevance_status": "relevant",
+        },
+        "entities": [],
+        "contextual_findings": {
+            "findings": [
+                f"Evaluated '{question}' against {len(chunks)} retrieved chunk(s) from full-text storage.",
+            ],
+            "relationships": [],
+            "answers_question": "Assembled from retrieved full-text chunks without an AI model.",
+            "limitations": ["Generated offline without an LLM; answers are extractive quotes."],
+            "unsupported_conclusions": [],
+        },
+        "evidence": evidence,
+        "sources": sources,
+        "answer_mode": "extractive",
+        "answer_note": "This answer was assembled from the crawled pages without an AI model.",
+        "provider": None,
+        "model": None,
+        "generator": "deterministic",
+    }
 
 
 # ---------------------------------------------------------------------------

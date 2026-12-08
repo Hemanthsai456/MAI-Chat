@@ -37,6 +37,7 @@ from .report import (
     build_result,
     parse_crawler_output,
 )
+from .retrieval import build_followup_search_query
 from .runner import run_approved_tool
 from .sessions import (
     get_max_active_crawls_per_session,
@@ -942,6 +943,8 @@ class TaskManager:
                 self._set_stage(task, "result_validated", "completed", "Streamed NDJSON pages and summary verified")
                 if task.thread_id and ingested_pages:
                     self.db.replace_thread_crawl_pages(task.thread_id, task.id, session_id=task.session_id)
+                if ingested_pages and task.session_id and not task.cancel_event.is_set():
+                    self.db.build_chunks_for_task(task.id, task.thread_id, task.session_id)
             elif cli.output_limit_exceeded:
                 res = build_message(FAILED, "error", "Task failed: tool output exceeded the safety byte limit.")
                 self._set_stage(task, "result_validated", "failed", "Tool output exceeded byte limit")
@@ -992,7 +995,17 @@ class TaskManager:
 
             intel = None
             try:
-                intel = generate_intelligence(question, crawl_doc, is_followup=True)
+                has_pages = (
+                    self.db.has_thread_crawl_pages(task.thread_id, session_id=task.session_id)
+                    if (task.thread_id and task.session_id)
+                    else False
+                )
+                if has_pages:
+                    search_query = build_followup_search_query(question, context.get("history"))
+                    chunks = self.db.search_thread_chunks(task.thread_id, task.session_id, search_query)
+                    intel = generate_intelligence(question, crawl_doc, is_followup=True, chunks=chunks)
+                else:
+                    intel = generate_intelligence(question, crawl_doc, is_followup=True)
             except Exception as exc:
                 log.warning("Intelligence generation on followup encountered error: %s", exc)
 
@@ -1003,8 +1016,11 @@ class TaskManager:
             banner_kind = "success" if task_status == SUCCEEDED else "warning"
             banner_text = f"Answered from the crawl of {host} (stored {time_str}). No new crawl was run."
 
-            # Filter referenced pages based on cited evidence or primary page
+            # Filter referenced pages based on cited sources/evidence or primary page
             cited_urls = {ev.get("source_url") for ev in (intel.get("evidence", []) if intel else []) if ev.get("source_url")}
+            for src in (intel.get("sources", []) if intel else []):
+                if isinstance(src, dict) and src.get("url"):
+                    cited_urls.add(src["url"])
             for ent in (intel.get("entities", []) if intel else []):
                 if ent.get("source_url"):
                     cited_urls.add(ent.get("source_url"))
@@ -1049,6 +1065,16 @@ class TaskManager:
                     "crawled_at": time_str,
                 },
             }
+            if intel and "sources" in intel:
+                payload["sources"] = intel["sources"]
+            if intel and "answer_mode" in intel:
+                payload["answer_mode"] = intel["answer_mode"]
+            if intel and "answer_note" in intel:
+                payload["answer_note"] = intel["answer_note"]
+            if intel and "provider" in intel:
+                payload["provider"] = intel["provider"]
+            if intel and "model" in intel:
+                payload["model"] = intel["model"]
 
             res = build_message(
                 task_status,

@@ -17,6 +17,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Generator
 
+from .retrieval import (
+    build_fts_match_query,
+    chunk_page_text,
+    diversify_chunks,
+    score_chunks_fallback,
+    tokenize_query,
+)
+
 log = logging.getLogger("buildsprint.database")
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "mai_chat.db"
@@ -252,12 +260,76 @@ def _migration_v5(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_crawl_pages_hash ON crawl_pages(content_hash)")
 
 
+def _check_fts5_supported(conn: sqlite3.Connection) -> bool:
+    try:
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS _fts5_probe USING fts5(x)")
+        conn.execute("DROP TABLE IF EXISTS _fts5_probe")
+        return True
+    except sqlite3.OperationalError:
+        return False
+
+
+def _migration_v6(conn: sqlite3.Connection) -> None:
+    """Version 6: Add crawl_chunks table and FTS5 external-content index with triggers."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS crawl_chunks (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            chunk_uid    TEXT NOT NULL UNIQUE,
+            page_id      TEXT NOT NULL,
+            task_id      TEXT NOT NULL,
+            thread_id    TEXT,
+            session_id   TEXT NOT NULL,
+            url          TEXT NOT NULL,
+            title        TEXT NOT NULL DEFAULT '',
+            heading_path TEXT NOT NULL DEFAULT '',
+            origin       TEXT NOT NULL DEFAULT 'primary',
+            chunk_index  INTEGER NOT NULL,
+            text         TEXT NOT NULL,
+            text_bytes   INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_crawl_chunks_session_thread ON crawl_chunks(session_id, thread_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_crawl_chunks_task ON crawl_chunks(task_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_crawl_chunks_page ON crawl_chunks(page_id)")
+
+    if _check_fts5_supported(conn):
+        conn.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS crawl_chunks_fts USING fts5(
+                text, title, heading_path,
+                content='crawl_chunks',
+                content_rowid='id',
+                tokenize='unicode61'
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_crawl_chunks_ai AFTER INSERT ON crawl_chunks BEGIN
+                INSERT INTO crawl_chunks_fts(rowid, text, title, heading_path)
+                VALUES (new.id, new.text, new.title, new.heading_path);
+            END
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_crawl_chunks_ad AFTER DELETE ON crawl_chunks BEGIN
+                INSERT INTO crawl_chunks_fts(crawl_chunks_fts, rowid, text, title, heading_path)
+                VALUES ('delete', old.id, old.text, old.title, old.heading_path);
+            END
+            """
+        )
+
+
 MIGRATIONS = [
     (1, "Create base tasks table and indexes", _migration_v1),
     (2, "Add stages_json column for historical stage timeline persistence", _migration_v2),
     (3, "Add conversation threads and thread messages", _migration_v3),
     (4, "Add anonymous sessions table and session_id ownership columns", _migration_v4),
     (5, "Add crawl_pages table for full-text page storage", _migration_v5),
+    (6, "Add crawl_chunks table and FTS5 index", _migration_v6),
 ]
 
 
@@ -273,6 +345,7 @@ class Database:
 
         self._mem_conn: sqlite3.Connection | None = None
         self._mem_lock = threading.RLock()
+        self.fts5_available = False
         if str(self.db_path) == ":memory:":
             self._mem_conn = sqlite3.connect(":memory:", check_same_thread=False, isolation_level=None)
             self._mem_conn.row_factory = sqlite3.Row
@@ -324,6 +397,9 @@ class Database:
     def _init_db(self) -> None:
         """Execute versioned database migrations in order."""
         with self._connection() as conn:
+            self.fts5_available = _check_fts5_supported(conn)
+            if not self.fts5_available:
+                log.warning("SQLite FTS5 is unavailable; retrieval will use Python token-overlap fallback.")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS schema_versions (
@@ -775,6 +851,7 @@ class Database:
                     if not exists:
                         conn.execute("COMMIT")
                         return False
+                    conn.execute("DELETE FROM crawl_chunks WHERE thread_id = ?", (thread_id,))
                     conn.execute("DELETE FROM crawl_pages WHERE thread_id = ?", (thread_id,))
                     conn.execute("DELETE FROM thread_messages WHERE thread_id = ?", (thread_id,))
                     cursor = conn.execute(
@@ -782,6 +859,7 @@ class Database:
                         (thread_id, session_id),
                     )
                 else:
+                    conn.execute("DELETE FROM crawl_chunks WHERE thread_id = ?", (thread_id,))
                     conn.execute("DELETE FROM crawl_pages WHERE thread_id = ?", (thread_id,))
                     conn.execute("DELETE FROM thread_messages WHERE thread_id = ?", (thread_id,))
                     cursor = conn.execute("DELETE FROM threads WHERE id = ?", (thread_id,))
@@ -973,6 +1051,7 @@ class Database:
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                conn.execute("DELETE FROM crawl_chunks WHERE session_id = ?", (session_id,))
                 conn.execute("DELETE FROM crawl_pages WHERE session_id = ?", (session_id,))
                 conn.execute(
                     "DELETE FROM thread_messages WHERE thread_id IN (SELECT id FROM threads WHERE session_id = ?)",
@@ -1001,6 +1080,10 @@ class Database:
                 if expired_ids:
                     placeholders = ",".join("?" for _ in expired_ids)
                     conn.execute(
+                        f"DELETE FROM crawl_chunks WHERE session_id IN ({placeholders})",
+                        expired_ids,
+                    )
+                    conn.execute(
                         f"DELETE FROM crawl_pages WHERE session_id IN ({placeholders})",
                         expired_ids,
                     )
@@ -1021,7 +1104,10 @@ class Database:
                         expired_ids,
                     )
 
-                # Purge legacy pre-session rows (session_id IS NULL) and orphan crawl_pages
+                # Purge legacy pre-session rows (session_id IS NULL) and orphan crawl_pages/chunks
+                conn.execute(
+                    "DELETE FROM crawl_chunks WHERE session_id IS NULL OR session_id NOT IN (SELECT id FROM sessions)"
+                )
                 conn.execute(
                     "DELETE FROM crawl_pages WHERE session_id IS NULL OR session_id NOT IN (SELECT id FROM sessions)"
                 )
@@ -1066,6 +1152,7 @@ class Database:
             ).fetchone()
             if victim is None:
                 break
+            conn.execute("DELETE FROM crawl_chunks WHERE page_id = ?", (victim["id"],))
             conn.execute("DELETE FROM crawl_pages WHERE id = ?", (victim["id"],))
             total -= int(victim["sz"] or 0)
             evicted += 1
@@ -1173,19 +1260,33 @@ class Database:
         keep_task_id: str,
         session_id: str | None = None,
     ) -> int:
-        """Delete previous crawl pages for a thread once a newer crawl has stored >=1 page."""
+        """Delete previous crawl pages and chunks for a thread once a newer crawl has stored >=1 page."""
         with self._connection() as conn:
-            if session_id is not None:
-                cur = conn.execute(
-                    "DELETE FROM crawl_pages WHERE thread_id = ? AND session_id = ? AND task_id != ?",
-                    (thread_id, session_id, keep_task_id),
-                )
-            else:
-                cur = conn.execute(
-                    "DELETE FROM crawl_pages WHERE thread_id = ? AND task_id != ?",
-                    (thread_id, keep_task_id),
-                )
-            return int(cur.rowcount or 0)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if session_id is not None:
+                    conn.execute(
+                        "DELETE FROM crawl_chunks WHERE thread_id = ? AND session_id = ? AND task_id != ?",
+                        (thread_id, session_id, keep_task_id),
+                    )
+                    cur = conn.execute(
+                        "DELETE FROM crawl_pages WHERE thread_id = ? AND session_id = ? AND task_id != ?",
+                        (thread_id, session_id, keep_task_id),
+                    )
+                else:
+                    conn.execute(
+                        "DELETE FROM crawl_chunks WHERE thread_id = ? AND task_id != ?",
+                        (thread_id, keep_task_id),
+                    )
+                    cur = conn.execute(
+                        "DELETE FROM crawl_pages WHERE thread_id = ? AND task_id != ?",
+                        (thread_id, keep_task_id),
+                    )
+                conn.execute("COMMIT")
+                return int(cur.rowcount or 0)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
 
     @staticmethod
     def _row_to_crawl_page(row: sqlite3.Row) -> dict[str, Any]:
@@ -1258,3 +1359,161 @@ class Database:
                 (task_id, session_id),
             ).fetchall()
             return [self._row_to_crawl_page(r) for r in rows]
+
+    def has_thread_crawl_pages(self, thread_id: str, session_id: str | None = None) -> bool:
+        """Return True if the thread has stored crawl_pages scoped to session_id."""
+        if not session_id or not thread_id:
+            return False
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM crawl_pages WHERE thread_id = ? AND session_id = ? LIMIT 1",
+                (thread_id, session_id),
+            ).fetchone()
+            return row is not None
+
+    def build_chunks_for_task(
+        self,
+        task_id: str,
+        thread_id: str | None,
+        session_id: str | None,
+    ) -> int:
+        """Chunk all stored crawl_pages for a task inside an atomic ownership check transaction."""
+        if not session_id or not task_id:
+            return 0
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone():
+                    conn.execute("COMMIT")
+                    return 0
+                if thread_id is not None:
+                    if not conn.execute(
+                        "SELECT 1 FROM threads WHERE id = ? AND session_id = ?",
+                        (thread_id, session_id),
+                    ).fetchone():
+                        conn.execute("COMMIT")
+                        return 0
+                task_row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                if task_row is not None and task_row["status"] == "cancelled":
+                    conn.execute("COMMIT")
+                    return 0
+
+                page_rows = conn.execute(
+                    """
+                    SELECT id, final_url, title, headings_json, origin, text
+                    FROM crawl_pages
+                    WHERE task_id = ? AND session_id = ?
+                    ORDER BY fetched_at ASC, id ASC
+                    """,
+                    (task_id, session_id),
+                ).fetchall()
+                if not page_rows:
+                    conn.execute("COMMIT")
+                    return 0
+
+                conn.execute("DELETE FROM crawl_chunks WHERE task_id = ?", (task_id,))
+                inserted = 0
+                for p_row in page_rows:
+                    try:
+                        headings = json.loads(p_row["headings_json"])
+                    except Exception:
+                        headings = []
+                    for ch in chunk_page_text(p_row["text"], headings):
+                        ch_text = ch["text"]
+                        conn.execute(
+                            """
+                            INSERT INTO crawl_chunks (
+                                chunk_uid, page_id, task_id, thread_id, session_id,
+                                url, title, heading_path, origin, chunk_index, text, text_bytes
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                uuid.uuid4().hex,
+                                p_row["id"],
+                                task_id,
+                                thread_id,
+                                session_id,
+                                p_row["final_url"],
+                                p_row["title"] or "",
+                                ch["heading_path"],
+                                p_row["origin"] or "primary",
+                                ch["chunk_index"],
+                                ch_text,
+                                len(ch_text.encode("utf-8")),
+                            ),
+                        )
+                        inserted += 1
+                conn.execute("COMMIT")
+                return inserted
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def search_thread_chunks(
+        self,
+        thread_id: str | None,
+        session_id: str | None,
+        query: str,
+        *,
+        k: int = 8,
+        max_per_page: int = 2,
+        char_budget: int = 12_000,
+    ) -> list[dict[str, Any]]:
+        """Search thread chunks scoped to session_id via FTS5 BM25 (or fallback), diversified across pages."""
+        if not thread_id or not session_id:
+            return []
+        terms = tokenize_query(query)
+        if not terms:
+            return []
+
+        candidates: list[dict[str, Any]] = []
+        with self._connection() as conn:
+            if self.fts5_available:
+                match_expr = build_fts_match_query(terms)
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT c.chunk_uid, c.page_id, c.task_id, c.url, c.title,
+                               c.heading_path, c.origin, c.chunk_index, c.text,
+                               bm25(crawl_chunks_fts) AS rank
+                        FROM crawl_chunks_fts
+                        JOIN crawl_chunks c ON c.id = crawl_chunks_fts.rowid
+                        WHERE crawl_chunks_fts MATCH ?
+                          AND c.session_id = ?
+                          AND c.thread_id = ?
+                        ORDER BY (CASE WHEN c.origin = 'primary' THEN 0 ELSE 1 END) ASC, rank ASC
+                        LIMIT ?
+                        """,
+                        (match_expr, session_id, thread_id, k * 4),
+                    ).fetchall()
+                    for r in rows:
+                        candidates.append({
+                            "chunk_uid": r["chunk_uid"],
+                            "page_id": r["page_id"],
+                            "task_id": r["task_id"],
+                            "url": r["url"],
+                            "title": r["title"],
+                            "heading_path": r["heading_path"],
+                            "origin": r["origin"],
+                            "chunk_index": r["chunk_index"],
+                            "text": r["text"],
+                            "score": -float(r["rank"]),
+                        })
+                except sqlite3.OperationalError as exc:
+                    log.warning("FTS5 query failed (%s); falling back to token-overlap scoring", exc)
+                    candidates = []
+
+            if not candidates and not self.fts5_available:
+                rows = conn.execute(
+                    """
+                    SELECT chunk_uid, page_id, task_id, url, title,
+                           heading_path, origin, chunk_index, text
+                    FROM crawl_chunks
+                    WHERE session_id = ? AND thread_id = ?
+                    """,
+                    (session_id, thread_id),
+                ).fetchall()
+                raw_chunks = [dict(r) for r in rows]
+                candidates = score_chunks_fallback(raw_chunks, terms)
+
+        return diversify_chunks(candidates, k=k, max_per_page=max_per_page, char_budget=char_budget)

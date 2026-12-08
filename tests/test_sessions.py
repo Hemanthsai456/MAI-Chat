@@ -14,6 +14,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -530,11 +531,15 @@ class SessionIsolationApiTests(unittest.TestCase):
         sid_a = alice.get_cookie_value().split(".")[0]
         proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
         try:
-            task = self.server.manager.submit(
-                "Crawl https://example.com",
-                Intent(task_type="website_crawl", url="https://example.com", max_pages=1),
+            task = Task(
+                id=uuid.uuid4().hex,
+                prompt="Crawl https://example.com",
+                intent=Intent(task_type="website_crawl", url="https://example.com", max_pages=1),
+                status="running",
                 session_id=sid_a,
             )
+            with self.server.manager._lock:
+                self.server.manager._tasks[task.id] = task
 
             # Monitor cancel_event in a background thread to terminate proc immediately (mirrors runner.py)
             def _watch_cancel() -> None:
@@ -557,6 +562,8 @@ class SessionIsolationApiTests(unittest.TestCase):
             _, _, bob_list = bob.request("GET", "/api/threads")
             self.assertEqual(bob_list["count"], 1)
         finally:
+            with self.server.manager._lock:
+                self.server.manager._tasks.pop(task.id, None)
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
