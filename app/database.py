@@ -22,6 +22,7 @@ from .retrieval import (
     chunk_page_text,
     diversify_chunks,
     score_chunks_fallback,
+    strip_cross_page_boilerplate,
     tokenize_query,
 )
 
@@ -1412,13 +1413,14 @@ class Database:
                     return 0
 
                 conn.execute("DELETE FROM crawl_chunks WHERE task_id = ?", (task_id,))
+                cleaned_texts = strip_cross_page_boilerplate([str(r["text"] or "") for r in page_rows])
                 inserted = 0
-                for p_row in page_rows:
+                for p_row, clean_txt in zip(page_rows, cleaned_texts, strict=True):
                     try:
                         headings = json.loads(p_row["headings_json"])
                     except Exception:
                         headings = []
-                    for ch in chunk_page_text(p_row["text"], headings):
+                    for ch in chunk_page_text(clean_txt, headings):
                         ch_text = ch["text"]
                         conn.execute(
                             """

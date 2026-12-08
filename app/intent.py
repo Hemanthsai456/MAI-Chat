@@ -20,6 +20,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
+from .llm import is_llm_enabled
 from .validation import ValidationError, normalise_url
 
 log = logging.getLogger("buildsprint.intent")
@@ -222,6 +223,8 @@ def _call_optional_llm(prompt: str) -> dict[str, Any] | None:
         LLM_MODEL: Model identifier (default: gpt-3.5-turbo or gemini-1.5-flash)
     Never exposes keys. Gracefully returns None on any failure so deterministic rules take over.
     """
+    if not is_llm_enabled():
+        return None
     api_key = os.environ.get("LLM_API_KEY")
     if not api_key:
         return None

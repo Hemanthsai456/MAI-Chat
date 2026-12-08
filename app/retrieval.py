@@ -1,13 +1,14 @@
 """Chunking, FTS5 query sanitization, and retrieval diversification for MAI-Chat."""
 from __future__ import annotations
 
-import re
+import unicodedata
 from typing import Any
 
 DEFAULT_MIN_CHUNK_CHARS = 800
 DEFAULT_TARGET_CHUNK_CHARS = 1000
 DEFAULT_MAX_CHUNK_CHARS = 1200
 DEFAULT_CHUNK_OVERLAP_CHARS = 120
+MAX_TOKEN_LEN = 64
 
 STOPWORDS = frozenset({
     "the", "and", "for", "with", "what", "how", "why", "when", "where", "who",
@@ -17,14 +18,47 @@ STOPWORDS = frozenset({
     "please", "site", "website", "page", "pages", "any", "some", "there",
 })
 
-_UNICODE_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+def _is_token_char(ch: str) -> bool:
+    """Keep Unicode letters (L*), numbers (N*), and combining marks (M*) inside tokens."""
+    cat = unicodedata.category(ch)
+    return bool(cat) and cat[0] in ("L", "N", "M")
+
+
+def _is_cjk_char(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        0x4E00 <= cp <= 0x9FFF
+        or 0x3400 <= cp <= 0x4DBF
+        or 0x3040 <= cp <= 0x30FF
+        or 0xAC00 <= cp <= 0xD7AF
+    )
+
+
+def _iter_unicode_tokens(text: str) -> list[str]:
+    tokens: list[str] = []
+    buf: list[str] = []
+    for ch in text:
+        if _is_token_char(ch):
+            if len(buf) < MAX_TOKEN_LEN:
+                buf.append(ch)
+        else:
+            if buf:
+                tokens.append("".join(buf))
+                buf.clear()
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
 
 
 def tokenize_query(text: str, max_terms: int = 12) -> list[str]:
-    """Extract sanitized, unicode-aware search terms without stopwords or FTS operators."""
+    """Extract sanitized, unicode-aware search terms without stopwords or FTS operators.
+
+    Preserves combining marks (M*) inside tokens for Indic/Arabic scripts, caps each
+    token at MAX_TOKEN_LEN (64 chars), and emits 2-char bigrams for unspaced CJK text.
+    """
     seen: set[str] = set()
     terms: list[str] = []
-    for raw in _UNICODE_TOKEN_RE.findall((text or "").lower()):
+    for raw in _iter_unicode_tokens((text or "").lower()):
         if len(raw) < 2 or raw in STOPWORDS:
             continue
         if raw in ("and", "or", "not", "near"):
@@ -34,6 +68,16 @@ def tokenize_query(text: str, max_terms: int = 12) -> list[str]:
             terms.append(raw)
             if len(terms) >= max_terms:
                 break
+        if any(_is_cjk_char(c) for c in raw) and len(raw) > 2:
+            for i in range(len(raw) - 1):
+                bg = raw[i : i + 2]
+                if bg not in seen and all(_is_cjk_char(c) for c in bg):
+                    seen.add(bg)
+                    terms.append(bg)
+                    if len(terms) >= max_terms:
+                        break
+        if len(terms) >= max_terms:
+            break
     return terms
 
 
@@ -82,6 +126,36 @@ def _heading_path_for_pos(headings: list[dict[str, Any]], pos: int) -> str:
         for deeper in [k for k in active if k > lvl]:
             del active[deeper]
     return " > ".join(active[k] for k in sorted(active))
+
+
+def strip_cross_page_boilerplate(texts: list[str]) -> list[str]:
+    """Remove lines repeating on >=50% of pages when len(texts) >= 4 (for chunking only)."""
+    if len(texts) < 4:
+        return list(texts)
+
+    doc_freq: dict[str, int] = {}
+    for txt in texts:
+        seen_lines: set[str] = set()
+        for raw_line in (txt or "").splitlines():
+            norm = " ".join(raw_line.split()).strip().lower()
+            if len(norm) >= 12 and norm not in seen_lines:
+                seen_lines.add(norm)
+                doc_freq[norm] = doc_freq.get(norm, 0) + 1
+
+    threshold = (len(texts) + 1) // 2  # >= 50% of pages
+    boilerplate = {line for line, cnt in doc_freq.items() if cnt >= threshold}
+    if not boilerplate:
+        return list(texts)
+
+    cleaned: list[str] = []
+    for txt in texts:
+        kept = [
+            raw_line
+            for raw_line in (txt or "").splitlines()
+            if " ".join(raw_line.split()).strip().lower() not in boilerplate
+        ]
+        cleaned.append("\n".join(kept))
+    return cleaned
 
 
 def chunk_page_text(

@@ -1003,7 +1003,13 @@ class TaskManager:
                 if has_pages:
                     search_query = build_followup_search_query(question, context.get("history"))
                     chunks = self.db.search_thread_chunks(task.thread_id, task.session_id, search_query)
-                    intel = generate_intelligence(question, crawl_doc, is_followup=True, chunks=chunks)
+                    intel = generate_intelligence(
+                        question,
+                        crawl_doc,
+                        is_followup=True,
+                        chunks=chunks,
+                        history=context.get("history"),
+                    )
                 else:
                     intel = generate_intelligence(question, crawl_doc, is_followup=True)
             except Exception as exc:

@@ -25,6 +25,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+from .llm import answer_with_llm, is_llm_enabled
 from .retrieval import tokenize_query
 
 log = logging.getLogger("buildsprint.intelligence")
@@ -47,6 +48,7 @@ def generate_intelligence(
     doc: dict[str, Any],
     is_followup: bool = False,
     chunks: list[dict[str, Any]] | None = None,
+    history: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Generate structured website intelligence grounded strictly in validated crawler output.
 
@@ -55,6 +57,13 @@ def generate_intelligence(
     """
     clean_question = (question or "").strip()
     if chunks is not None:
+        if chunks and is_llm_enabled():
+            try:
+                llm_res = answer_with_llm(clean_question, chunks, history=history)
+                if llm_res:
+                    return _build_chunk_llm_intelligence(clean_question, doc, chunks, llm_res)
+            except Exception as exc:
+                log.warning("LLM answer failed (%s); falling back to extractive answer", exc)
         return _generate_chunk_extractive_intelligence(clean_question, doc, chunks, is_followup=is_followup)
 
     pages = doc.get("pages") or []
@@ -63,8 +72,8 @@ def generate_intelligence(
     if not pages:
         return _build_empty_intelligence(clean_question, doc)
 
-    # Attempt LLM intelligence if configured
-    if os.environ.get("LLM_API_KEY"):
+    # Attempt LLM intelligence if configured and enabled
+    if is_llm_enabled() and os.environ.get("LLM_API_KEY"):
         try:
             llm_result = _call_llm_intelligence(clean_question, doc, is_followup=is_followup)
             if llm_result:
@@ -76,6 +85,137 @@ def generate_intelligence(
     return _generate_deterministic_intelligence(clean_question, doc, is_followup=is_followup)
 
 
+def _build_chunk_llm_intelligence(
+    question: str,
+    doc: dict[str, Any],
+    chunks: list[dict[str, Any]],
+    llm_res: dict[str, Any],
+) -> dict[str, Any]:
+    host = doc.get("host") or "target website"
+    sources = list(llm_res.get("sources") or [])
+    answer = str(llm_res.get("answer") or "")
+    mode = str(llm_res.get("answer_mode") or "llm")
+    chunk_by_url = {str(ch.get("url") or ""): ch for ch in chunks}
+    evidence = [
+        {
+            "claim": answer[:200],
+            "source_url": s["url"],
+            "supporting_text": str((chunk_by_url.get(s["url"]) or {}).get("text") or "")[:220],
+            "confidence": CONF_SUPPORTED,
+        }
+        for s in sources
+    ]
+    return {
+        "direct_answer": answer,
+        "website_overview": {
+            "represents": f"Question Target: {question}",
+            "purpose": f"Scope: Grounded query against stored crawl of {host}.",
+            "categories": [],
+            "relevance": f"Answered using {len(sources)} cited source(s) from {host}.",
+            "relevance_status": "not_relevant" if mode == "not_found" else "relevant",
+        },
+        "entities": [],
+        "contextual_findings": {
+            "findings": [f"Answered '{question}' using {llm_res.get('provider')}/{llm_res.get('model')}."],
+            "relationships": [],
+            "answers_question": "Grounded in retrieved full-text chunks.",
+            "limitations": [],
+            "unsupported_conclusions": [],
+        },
+        "evidence": evidence,
+        "sources": sources,
+        "answer_mode": mode,
+        "answer_note": None,
+        "provider": llm_res.get("provider"),
+        "model": llm_res.get("model"),
+        "generator": "llm",
+    }
+
+
+_RAW_URL_RE = re.compile(r"https?://[^\s<>\]\)\"']+", re.IGNORECASE)
+_OVERVIEW_RE = re.compile(
+    r"(?:\bwhat\s+is\s+(?:this|it)\s+about\b|\bsummari[sz]e\b|\boverview\b|"
+    r"\btell\s+me\s+about\b|\bwhat\s+does\b.*\bsay\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_overview_question(question: str, terms: list[str]) -> bool:
+    q = (question or "").strip()
+    if _OVERVIEW_RE.search(q):
+        return True
+    return len(terms) <= 1 and any(w in q.lower() for w in ("about", "summary", "overview", "say"))
+
+
+def _extract_clean_sentences(text: str, heading_texts: set[str] | None = None) -> list[str]:
+    """Extract clean, whole prose sentences; reject fragments, headings, FAQ questions, and menu/URL lines."""
+    h_low = {h.strip().lower() for h in (heading_texts or set()) if h}
+    out: list[str] = []
+    seen: set[str] = set()
+    for block in (text or "").splitlines():
+        block_s = " ".join(block.split()).strip()
+        if not block_s or block_s.lower() in h_low:
+            continue
+        # Reject URL-heavy lines before splitting
+        urls_in_block = _RAW_URL_RE.findall(block_s)
+        no_url_block = _RAW_URL_RE.sub("", block_s).strip()
+        if urls_in_block and len(no_url_block.split()) < 6:
+            continue
+        for raw_sent in re.split(r"(?<=[.!?])\s+", no_url_block):
+            sent = " ".join(raw_sent.split()).strip()
+            if len(sent) < 30 or len(sent) > 360:
+                continue
+            if sent.endswith("?") or sent.endswith("..."):
+                continue
+            if not (sent.endswith(".") or sent.endswith("!")):
+                continue
+            if not (sent[0].isupper() or sent[0].isdigit() or sent[0] in ('"', "'")):
+                continue
+            words = sent.split()
+            if len(words) < 5:
+                continue
+            if sent.lower() in h_low:
+                continue
+            key = sent.lower()
+            if key not in seen:
+                seen.add(key)
+                out.append(sent)
+    return out
+
+
+def _renumber_citations(
+    chosen: list[tuple[int, str, dict[str, Any]]],
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Renumber citations 1..n in order of first appearance and build matching sources + evidence."""
+    key_to_id: dict[tuple[str, str], int] = {}
+    sources: list[dict[str, Any]] = []
+    answer_parts: list[str] = []
+    evidence: list[dict[str, Any]] = []
+
+    for hits, sent, meta in chosen:
+        s_key = (str(meta.get("url") or ""), str(meta.get("heading") or ""))
+        if s_key not in key_to_id:
+            new_id = len(sources) + 1
+            key_to_id[s_key] = new_id
+            sources.append({
+                "id": new_id,
+                "url": str(meta.get("url") or ""),
+                "title": str(meta.get("title") or ""),
+                "heading": str(meta.get("heading") or ""),
+                "origin": str(meta.get("origin") or "primary"),
+            })
+        cid = key_to_id[s_key]
+        answer_parts.append(f"{sent} [{cid}]")
+        conf = CONF_SUPPORTED if hits >= int(meta.get("support_threshold", 2)) else CONF_PARTIAL
+        evidence.append({
+            "claim": sent,
+            "source_url": str(meta.get("url") or ""),
+            "supporting_text": sent[:220],
+            "confidence": conf,
+        })
+    return " ".join(answer_parts), sources, evidence
+
+
 def _generate_chunk_extractive_intelligence(
     question: str,
     doc: dict[str, Any],
@@ -85,96 +225,139 @@ def _generate_chunk_extractive_intelligence(
 ) -> dict[str, Any]:
     """Assemble an offline extractive answer with numbered [n] citations from retrieved chunks."""
     host = doc.get("host") or "target website"
-    if not chunks:
+    terms = tokenize_query(question)
+    pages = doc.get("pages") or []
+    closest_titles = [str(p.get("title") or p.get("url") or "") for p in pages[:3] if p.get("title") or p.get("url")]
+
+    def _not_found_result(reason: str) -> dict[str, Any]:
+        titles_note = f" Closest pages found: {'; '.join(closest_titles)}." if closest_titles else ""
         return {
-            "direct_answer": "The crawled pages do not appear to contain information answering that question.",
+            "direct_answer": f"The crawled pages do not appear to contain information answering that question.{titles_note}",
             "website_overview": {
                 "represents": f"Question Target: {question}",
                 "purpose": f"Scope: Grounded query against stored crawl of {host}.",
                 "categories": [],
-                "relevance": "No matching content was found in the crawled pages.",
+                "relevance": reason,
                 "relevance_status": "not_relevant",
             },
             "entities": [],
             "contextual_findings": {
-                "findings": [f"No stored crawl chunks matched '{question}'."],
+                "findings": [reason],
                 "relationships": [],
                 "answers_question": "No matching content found in the crawled pages.",
-                "limitations": ["No relevant chunks were retrieved for this query."],
+                "limitations": ["No relevant sentences were retrieved for this query."],
                 "unsupported_conclusions": [],
             },
             "evidence": [],
             "sources": [],
             "answer_mode": "not_found",
-            "answer_note": "No matching content was found in the crawled pages.",
+            "answer_note": reason,
             "provider": None,
             "model": None,
             "generator": "deterministic",
         }
 
-    terms = tokenize_query(question)
-    all_sources = [
-        {
-            "id": idx,
-            "url": str(ch.get("url") or ""),
-            "title": str(ch.get("title") or ""),
-            "heading": str(ch.get("heading_path") or ""),
-            "origin": str(ch.get("origin") or "primary"),
-        }
-        for idx, ch in enumerate(chunks, 1)
-    ]
+    # Overview mode for vague or summary-style questions
+    if _is_overview_question(question, terms) and (pages or chunks):
+        p0 = pages[0] if pages else {}
+        p0_url = str(p0.get("url") or (chunks[0].get("url") if chunks else ""))
+        p0_title = str(p0.get("title") or (chunks[0].get("title") if chunks else "") or host)
+        p0_desc = str(p0.get("meta_description") or "").strip()
+        p0_headings = [str(h.get("text") or "") for h in p0.get("headings", []) if isinstance(h, dict) and h.get("text")][:4]
+        p0_chunks = [ch for ch in chunks if str(ch.get("url") or "") == p0_url] or ([chunks[0]] if chunks else [])
+        heading_set = set(p0_headings)
+        prose_sents: list[str] = []
+        for ch in p0_chunks:
+            prose_sents.extend(_extract_clean_sentences(str(ch.get("text") or ""), heading_set))
+        if not prose_sents and p0.get("excerpt"):
+            prose_sents = _extract_clean_sentences(str(p0["excerpt"]), heading_set)
 
-    # Score individual sentences across retrieved chunks
-    scored_sents: list[tuple[float, int, str]] = []
+        overview_parts: list[str] = []
+        if p0_title:
+            overview_parts.append(f"{p0_title} [1].")
+        if p0_desc:
+            desc_clean = _RAW_URL_RE.sub("", p0_desc).strip().rstrip(".")
+            if desc_clean:
+                overview_parts.append(f"{desc_clean} [1].")
+        for s in prose_sents[:2]:
+            overview_parts.append(f"{s} [1]")
+        if p0_headings:
+            overview_parts.append(f"Key sections: {', '.join(p0_headings[:4])} [1].")
+
+        if overview_parts:
+            src0 = {
+                "id": 1,
+                "url": p0_url,
+                "title": p0_title,
+                "heading": str((p0_chunks[0].get("heading_path") if p0_chunks else "") or ""),
+                "origin": str((p0_chunks[0].get("origin") if p0_chunks else "primary") or "primary"),
+            }
+            ev_text = prose_sents[0][:220] if prose_sents else (p0_desc[:220] or p0_title)
+            return {
+                "direct_answer": " ".join(overview_parts),
+                "website_overview": {
+                    "represents": p0_title,
+                    "purpose": p0_desc or f"Primary page of {host}.",
+                    "categories": p0_headings[:4],
+                    "relevance": f"Summarized primary page {p0_title}.",
+                    "relevance_status": "relevant",
+                },
+                "entities": [],
+                "contextual_findings": {
+                    "findings": [f"Summarized primary page '{p0_title}' from stored crawl."],
+                    "relationships": [],
+                    "answers_question": "Overview assembled from primary page without an AI model.",
+                    "limitations": ["Generated offline without an LLM."],
+                    "unsupported_conclusions": [],
+                },
+                "evidence": [{
+                    "claim": overview_parts[0],
+                    "source_url": p0_url,
+                    "supporting_text": ev_text,
+                    "confidence": CONF_SUPPORTED if prose_sents else CONF_PARTIAL,
+                }],
+                "sources": [src0],
+                "answer_mode": "extractive",
+                "answer_note": "This answer was assembled from the crawled pages without an AI model.",
+                "provider": None,
+                "model": None,
+                "generator": "deterministic",
+            }
+
+    if not chunks:
+        return _not_found_result("No matching content was found in the crawled pages.")
+
+    support_threshold = 2 if len(terms) >= 2 else 1
+    scored_sents: list[tuple[float, int, str, dict[str, Any]]] = []
     seen_sents: set[str] = set()
-    for idx, ch in enumerate(chunks, 1):
+    for ch in chunks:
         origin_bonus = 0.5 if ch.get("origin", "primary") == "primary" else 0.0
-        for raw_sent in re.split(r"(?<=[.!?])\s+|\n+", str(ch.get("text") or "")):
-            sent = " ".join(raw_sent.split()).strip()
-            if len(sent) < 25 or len(sent) > 360:
-                continue
+        chunk_score_norm = min(float(ch.get("score") or 0.0), 10.0) * 0.1
+        heading_str = str(ch.get("heading_path") or "")
+        heading_set = {h.strip() for h in heading_str.split(">") if h.strip()}
+        for sent in _extract_clean_sentences(str(ch.get("text") or ""), heading_set):
             key = sent.lower()
             if key in seen_sents:
                 continue
             seen_sents.add(key)
-            low = key
-            hits = sum(1 for t in terms if t in low)
-            if hits > 0 or not terms:
-                scored_sents.append((hits + origin_bonus, idx, sent))
+            hits = sum(1 for t in terms if t in key)
+            if hits > 0:
+                total_score = hits * 3.0 + chunk_score_norm + origin_bonus
+                meta = {
+                    "url": ch.get("url", ""),
+                    "title": ch.get("title", ""),
+                    "heading": heading_str,
+                    "origin": ch.get("origin", "primary"),
+                    "support_threshold": support_threshold,
+                }
+                scored_sents.append((total_score, hits, sent, meta))
 
-    scored_sents.sort(key=lambda x: (-x[0], x[1]))
-    chosen = scored_sents[:3]
+    if not scored_sents:
+        return _not_found_result("No relevant sentences matched the query terms in the crawled pages.")
 
-    if chosen:
-        answer_parts = [f"{sent} [{src_id}]" for _, src_id, sent in chosen]
-        direct_answer = " ".join(answer_parts)
-        cited_ids = []
-        for _, src_id, _ in chosen:
-            if src_id not in cited_ids:
-                cited_ids.append(src_id)
-        sources = [all_sources[i - 1] for i in cited_ids]
-        evidence = [
-            {
-                "claim": sent,
-                "source_url": all_sources[src_id - 1]["url"],
-                "supporting_text": sent[:220],
-                "confidence": CONF_SUPPORTED if score >= 2 else CONF_PARTIAL,
-            }
-            for score, src_id, sent in chosen
-        ]
-    else:
-        ch0 = chunks[0]
-        snippet = " ".join(str(ch0.get("text") or "").split())[:260]
-        direct_answer = f"{snippet} [1]"
-        sources = [all_sources[0]]
-        evidence = [
-            {
-                "claim": f"Retrieved content from {all_sources[0]['url']}",
-                "source_url": all_sources[0]["url"],
-                "supporting_text": snippet[:220],
-                "confidence": CONF_PARTIAL,
-            }
-        ]
+    scored_sents.sort(key=lambda x: (-x[0], -x[1]))
+    chosen = [(hits, sent, meta) for _, hits, sent, meta in scored_sents[:3]]
+    direct_answer, sources, evidence = _renumber_citations(chosen)
 
     return {
         "direct_answer": direct_answer,

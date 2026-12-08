@@ -255,3 +255,98 @@ class RetrievalAndChunkingTests(unittest.TestCase):
             self.assertIn("Legacy widget", fu_old.result["answer"])
         finally:
             mgr.shutdown()
+
+    def test_sqlite_style_boilerplate_overview_and_specific_extractive_citations(self) -> None:
+        from app.intelligence import generate_intelligence
+
+        menu = "Small. Fast. Reliable. Choose any three. Home Menu About Documentation Download"
+        pages = [
+            (
+                "https://sqlite.org/about.html",
+                "About SQLite",
+                f"{menu}\n\nWhat is SQLite?\nSQLite is an in-process library that implements a self-contained, serverless, zero-configuration, transactional SQL database engine.\n\nSee https://sqlite.org/download.html for files.",
+            ),
+            (
+                "https://sqlite.org/download.html",
+                "SQLite Download Page",
+                f"{menu}\n\nhttps://sqlite.org/2026/sqlite-amalgamation.zip https://sqlite.org/2026/sqlite-tools.zip",
+            ),
+            (
+                "https://sqlite.org/faq.html",
+                "SQLite Frequently Asked Questions",
+                f"{menu}\n\nHow do I use transactions?\nTransactions in SQLite are fully ACID compliant across all processes.",
+            ),
+            (
+                "https://sqlite.org/docs.html",
+                "SQLite Documentation",
+                f"{menu}\n\nSQLite supports standard SQL syntax and full-text search extensions.",
+            ),
+        ]
+        db = Database(self.db_path)
+        try:
+            db.ensure_session("s-sq")
+            db.create_thread("t-sq", "SQLite", session_id="s-sq")
+            for idx, (u, title, txt) in enumerate(pages):
+                db.save_crawl_page(
+                    {
+                        "url": u,
+                        "final_url": u,
+                        "host": "sqlite.org",
+                        "origin": "primary",
+                        "depth": 0 if idx == 0 else 1,
+                        "title": title,
+                        "text": txt,
+                        "fetched_at": 100.0 + idx,
+                    },
+                    task_id="task-sq",
+                    thread_id="t-sq",
+                    session_id="s-sq",
+                )
+            db.build_chunks_for_task("task-sq", "t-sq", "s-sq")
+
+            # Stored page text keeps the menu unchanged; chunk index stripped it
+            stored_pages = db.list_thread_crawl_pages("t-sq", session_id="s-sq")
+            self.assertIn(menu, stored_pages[0]["text"])
+            with db._connection() as conn:
+                chunk_texts = [r[0] for r in conn.execute("SELECT text FROM crawl_chunks WHERE task_id = 'task-sq'").fetchall()]
+            self.assertTrue(all(menu not in ct for ct in chunk_texts))
+
+            doc = {
+                "host": "sqlite.org",
+                "pages": [
+                    {
+                        "url": "https://sqlite.org/about.html",
+                        "title": "About SQLite",
+                        "meta_description": "Self-contained SQL database engine.",
+                        "headings": [{"level": 1, "text": "About SQLite"}],
+                        "excerpt": "SQLite is an in-process library that implements a self-contained, serverless, zero-configuration, transactional SQL database engine.",
+                    },
+                    {"url": "https://sqlite.org/faq.html", "title": "SQLite Frequently Asked Questions"},
+                ],
+            }
+
+            with mock.patch.dict(os.environ, {"LLM_ENABLED": "0"}):
+                # 1. Vague question -> overview mode on primary page
+                chunks_vague = db.search_thread_chunks("t-sq", "s-sq", "What does sqlite say about?")
+                res_vague = generate_intelligence("What does sqlite say about?", doc, is_followup=True, chunks=chunks_vague)
+                self.assertEqual(res_vague["answer_mode"], "extractive")
+                self.assertIn("[1]", res_vague["direct_answer"])
+                self.assertNotIn("https://", res_vague["direct_answer"])
+                self.assertEqual([s["id"] for s in res_vague["sources"]], [1])
+
+                # 2. Specific question -> whole sentences, supported confidence, sequential 1..n citations
+                chunks_spec = db.search_thread_chunks("t-sq", "s-sq", "is SQLite serverless?")
+                res_spec = generate_intelligence("is SQLite serverless?", doc, is_followup=True, chunks=chunks_spec)
+                self.assertEqual(res_spec["answer_mode"], "extractive")
+                self.assertIn("serverless", res_spec["direct_answer"].lower())
+                self.assertNotIn("https://", res_spec["direct_answer"])
+                self.assertEqual([s["id"] for s in res_spec["sources"]], list(range(1, len(res_spec["sources"]) + 1)))
+                self.assertEqual(res_spec["evidence"][0]["confidence"], "supported")
+
+                # 3. Unmatched question -> not_found with closest page titles
+                chunks_none = db.search_thread_chunks("t-sq", "s-sq", "quantum blockchain price")
+                res_none = generate_intelligence("quantum blockchain price", doc, is_followup=True, chunks=chunks_none)
+                self.assertEqual(res_none["answer_mode"], "not_found")
+                self.assertIn("About SQLite", res_none["direct_answer"])
+        finally:
+            db.close()

@@ -37,12 +37,28 @@ _STANDARD_RECORD_ATTRS = frozenset({
     "threadName",
 })
 
-_SECRET_ENV_KEYS = ("LLM_API_KEY", "INTERNAL_SIGNING_KEY")
+_SECRET_ENV_KEYS = (
+    "LLM_API_KEY",
+    "GROQ_API_KEY",
+    "GROQ_API",
+    "GEMINI_API_KEY",
+    "GEMINI_API",
+    "INTERNAL_SIGNING_KEY",
+    "SESSION_SECRET",
+)
+_GROQ_KEY_RE = re.compile(r"\bgsk_[A-Za-z0-9_-]{8,}\b")
+_GEMINI_KEY_RE = re.compile(r"\bAIza[A-Za-z0-9_-]{8,}\b")
+_GEMINI_AQ_KEY_RE = re.compile(r"\bAQ\.[A-Za-z0-9_.-]{8,}\b")
+_BEARER_RE = re.compile(r"(Bearer\s+)[^\s\"']+", re.IGNORECASE)
 
 
 def redact_secrets(text: str) -> str:
-    """Redact credentials in URLs (user:pass@) and known secret env values."""
+    """Redact credentials in URLs, known secret env values, and provider key shapes."""
     cleaned = _USERINFO_RE.sub(r"\1\2:***@", text)
+    cleaned = _GROQ_KEY_RE.sub("gsk_***", cleaned)
+    cleaned = _GEMINI_KEY_RE.sub("AIza***", cleaned)
+    cleaned = _GEMINI_AQ_KEY_RE.sub("AQ.***", cleaned)
+    cleaned = _BEARER_RE.sub(r"\1***", cleaned)
     for key in _SECRET_ENV_KEYS:
         val = os.environ.get(key)
         if val and len(val) >= 4 and val in cleaned:
