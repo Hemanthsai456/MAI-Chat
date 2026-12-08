@@ -20,7 +20,8 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
-from .llm import is_llm_enabled
+from .llm import is_llm_enabled, plan_with_llm
+from .planner import PlannerAction, plan_with_rules
 from .validation import ValidationError, normalise_url
 
 log = logging.getLogger("buildsprint.intent")
@@ -278,6 +279,57 @@ def _call_optional_llm(prompt: str) -> dict[str, Any] | None:
     return None
 
 
+def _intent_from_planner_action(prompt: str, action: PlannerAction) -> Intent:
+    """Convert a validated PlannerAction(action='crawl_site') into Intent + TaskPlan."""
+    assert action.url is not None
+    lowered = prompt.lower()
+    notes: list[str] = []
+    if action.source == "llm":
+        notes.append("Structured plan generated via function-calling planner and verified by backend.")
+    elif not any(keyword in lowered for keyword in CRAWL_KEYWORDS):
+        notes.append("No explicit task words found, so I'm assuming you want the site crawled and summarised.")
+
+    max_pages = action.max_pages if action.max_pages is not None else DEFAULT_PAGES
+    explicit_max_pages = action.max_pages is not None
+    if explicit_max_pages:
+        m = _PAGES_RE.search(lowered)
+        if m and int(m.group(1)) != max_pages:
+            notes.append(f"Page limit set to {max_pages} (allowed range is 1 to {MAX_PAGES}).")
+    if not action.follow_external:
+        notes.append("External links will not be followed (primary site only).")
+
+    max_depth = 2
+    depth_match = _DEPTH_RE.search(lowered)
+    if depth_match:
+        max_depth = min(max(int(depth_match.group(1)), 0), MAX_DEPTH)
+
+    extraction_fields = _detect_extraction_fields(prompt)
+    if extraction_fields:
+        notes.append(f"Target extraction schema: {', '.join(extraction_fields)}.")
+
+    plan = TaskPlan(
+        task_type=TASK_CRAWL,
+        target_url=action.url,
+        requested_operation="crawl_and_extract",
+        expected_output_format="json",
+        max_pages=max_pages,
+        max_depth=max_depth,
+        extraction_fields=tuple(extraction_fields),
+        confirmation_needed=False,
+        execution_steps=(
+            "Validate target URL against SSRF policy",
+            f"Select approved tool 'site-crawler' (limit: {max_pages} pages, depth: {max_depth})",
+            "Launch isolated CLI subprocess and stream captured output",
+            "Validate JSON document structure and extract requested schema fields",
+            "Synthesize verified summary and format execution report",
+        ),
+        source=action.source,
+        follow_external=action.follow_external,
+        explicit_max_pages=explicit_max_pages,
+    )
+    return Intent(task_type=TASK_CRAWL, url=action.url, max_pages=max_pages, notes=tuple(notes), plan=plan)
+
+
 def parse_intent(prompt: object) -> Intent:
     """Parse user prompt into an Intent and structured TaskPlan.
 
@@ -333,7 +385,21 @@ def parse_intent(prompt: object) -> Intent:
         except Exception as exc:
             log.warning("LLM plan rejected during validation (%s); falling back to rule parser", exc)
 
-    # Deterministic rule-based parsing
+    # Deterministic rule-based parsing (via planner) with optional function-calling fallback
+    rule_action = plan_with_rules(text, has_crawled_pages=False)
+    if rule_action.confident:
+        if rule_action.action == "crawl_site":
+            return _intent_from_planner_action(text, rule_action)
+        if rule_action.action == "ask_clarification":
+            raise IntentError(rule_action.message or "Please provide a valid public website URL.")
+
+    llm_action = plan_with_llm(text, has_crawled_pages=False)
+    if llm_action is not None:
+        if llm_action.action == "crawl_site":
+            return _intent_from_planner_action(text, llm_action)
+        if llm_action.action == "ask_clarification":
+            raise IntentError(llm_action.message or "Please provide a valid public website URL.")
+
     return _parse_with_rules(text)
 
 
@@ -379,20 +445,31 @@ def route_thread_message(prompt: str, thread_context: dict[str, Any] | None) -> 
     if len(text) > 1000:
         raise IntentError("Prompt is too long (maximum 1000 characters).")
 
-    raw_url = extract_url(text)
-    if raw_url is not None:
-        # Prompt contains a URL attempt; parse with parse_intent (which validates the URL)
-        crawl_intent = parse_intent(text)
-        return RouteDecision(action="crawl", intent=crawl_intent)
-
     ctx = thread_context or {}
     has_crawl_doc = bool(ctx.get("crawl_doc"))
+    current_host: str | None = None
+    raw_target = ctx.get("target_url")
+    if isinstance(raw_target, str) and raw_target:
+        current_host = urllib.parse.urlsplit(raw_target).hostname
 
-    if has_crawl_doc:
-        followup_intent = parse_followup(text)
-        return RouteDecision(action="followup", question=followup_intent.question)
+    rule_action = plan_with_rules(text, has_crawled_pages=has_crawl_doc, current_host=current_host)
+    if rule_action.confident:
+        action = rule_action
+    else:
+        llm_action = plan_with_llm(text, has_crawled_pages=has_crawl_doc, current_host=current_host)
+        action = llm_action if llm_action is not None else rule_action
+
+    if action.action == "crawl_site":
+        return RouteDecision(action="crawl", intent=_intent_from_planner_action(text, action))
+
+    if action.action == "answer_question":
+        return RouteDecision(action="followup", question=action.question or text)
+
+    # If the user attempted to provide a URL or non-http scheme that failed validation, raise IntentError (400)
+    if extract_url(text) is not None or re.search(r"\b(?:file|javascript|data|ftp|gopher)://|\bjavascript:", text, re.IGNORECASE):
+        raise IntentError(action.message or "That address isn't usable.")
 
     return RouteDecision(
         action="needs_url",
-        message="Give me a website to work on first, e.g. Crawl https://example.com.",
+        message=action.message or "Give me a website to work on first, e.g. Crawl https://example.com.",
     )
