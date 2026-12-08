@@ -232,7 +232,7 @@ Detailed threat models and defense-in-depth controls are documented in [docs/SEC
 | `HOST` | `127.0.0.1` | Server bind host. Keep on localhost unless behind authenticated reverse-proxy. |
 | `PORT` | `8000` | HTTP port. |
 | `MAI_DB_PATH` | `data/mai_chat.db` | Location of persistent SQLite database. |
-| `MAI_MAX_WORKERS` | `3` | Worker pool concurrency limit. |
+| `MAI_MAX_WORKERS` | `2` | Worker pool concurrency limit (sized for 512 MB RAM budget). |
 | `MAI_QUEUE_CAPACITY` | `50` | Maximum queued tasks before returning HTTP 429. |
 | `LLM_API_KEY` | *unset* | Optional API key for structured LLM planner (OpenAI-compatible). |
 | `LLM_API_BASE` | `https://api.openai.com/v1` | Optional API base URL for LLM planner. |
@@ -246,6 +246,13 @@ Detailed threat models and defense-in-depth controls are documented in [docs/SEC
 | `MAX_CRAWLS_PER_SESSION_PER_HOUR` | `10` | Maximum crawls per session per hour. |
 | `MAX_NEW_SESSIONS_PER_IP_PER_HOUR` | `30` | Maximum new persisted sessions created per IP per hour. |
 | `ALLOWED_ORIGINS` | *unset* | Optional comma-separated allowed `Origin` values for CSRF checks. |
+| `MAI_TASK_TIMEOUT_S` | `90` | Hard wall-clock timeout per tool subprocess in seconds. |
+| `MAI_MAX_OUTPUT_BYTES` | `2000000` | Combined stdout+stderr byte cap before terminating the tool subprocess. |
+| `MAI_RLIMIT_CPU_S` | `60` | Linux `RLIMIT_CPU` seconds per tool subprocess. |
+| `MAI_RLIMIT_AS_MB` | `160` | Linux `RLIMIT_AS` virtual address space cap (MB) per tool subprocess. |
+| `MAI_RLIMIT_NOFILE` | `64` | Linux `RLIMIT_NOFILE` open file descriptor cap per tool subprocess. |
+| `MAI_RLIMIT_NPROC` | `64` | Linux `RLIMIT_NPROC` process/thread cap for UID `10001`. |
+| `MAI_RLIMIT_FSIZE_MB` | `10` | Linux `RLIMIT_FSIZE` max file write size (MB) per tool subprocess. |
 
 ---
 

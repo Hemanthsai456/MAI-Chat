@@ -46,9 +46,9 @@ from .validation import ValidationError, validate_public_url
 
 log = logging.getLogger("buildsprint.tasks")
 
-CRAWL_TIMEOUT_S = 90
+CRAWL_TIMEOUT_S = float(os.environ.get("MAI_TASK_TIMEOUT_S", "90"))
 MAX_TASKS_KEPT = 200
-DEFAULT_MAX_WORKERS = int(os.environ.get("MAI_MAX_WORKERS", "3"))
+DEFAULT_MAX_WORKERS = int(os.environ.get("MAI_MAX_WORKERS", "2"))
 DEFAULT_QUEUE_CAPACITY = int(os.environ.get("MAI_QUEUE_CAPACITY", "50"))
 TERMINAL_STATES = frozenset({"succeeded", "partial", "failed", "timed_out", "cancelled"})
 
@@ -813,8 +813,12 @@ class TaskManager:
             self._update(task, note=f"Crawler exited with code {cli.exit_code} after {cli.duration_s}s")
 
             self._set_stage(task, "result_validated", "active", "Validating crawler JSON document")
-            res = build_result(task.intent, cli, original_prompt=task.prompt)
-            self._set_stage(task, "result_validated", "completed", "JSON schema and page structures verified")
+            if cli.output_limit_exceeded:
+                res = build_message(FAILED, "error", "Task failed: tool output exceeded the safety byte limit.")
+                self._set_stage(task, "result_validated", "failed", "Tool output exceeded byte limit")
+            else:
+                res = build_result(task.intent, cli, original_prompt=task.prompt)
+                self._set_stage(task, "result_validated", "completed", "JSON schema and page structures verified")
 
             if task.thread_id:
                 self._handle_thread_crawl_result(task, res, cli)

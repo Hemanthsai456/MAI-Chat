@@ -21,8 +21,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app import server, sessions  # noqa: E402
-from app.database import Database  # noqa: E402
+from app.database import Database, TaskRecord  # noqa: E402
 from app.intent import Intent  # noqa: E402
+from app.tasks import Task  # noqa: E402
 
 
 class CookieClient:
@@ -396,26 +397,40 @@ class SessionIsolationApiTests(unittest.TestCase):
             self.assertEqual(st3, 429)
             self.assertIn("Thread limit reached", b3["error"])
 
-            # Active crawl cap: seed a running crawl in memory for this session
+            # Active crawl cap: seed a running crawl in memory for this session (no worker race)
             sid = user.get_cookie_value().split(".")[0]
-            active_task = self.server.manager.submit(
-                "Crawl https://example.com",
-                Intent(task_type="website_crawl", url="https://example.com", max_pages=1),
+            active_task = Task(
+                id="a" * 32,
+                prompt="Crawl https://example.com",
+                intent=Intent(task_type="website_crawl", url="https://example.com", max_pages=1),
+                status="running",
                 session_id=sid,
             )
-            st_active, _, b_active = user.request("POST", "/api/tasks", {"prompt": "Crawl https://example.org"})
-            self.assertEqual(st_active, 429)
-            self.assertIn("active crawl in progress", b_active["error"])
+            with self.server.manager._lock:
+                self.server.manager._tasks[active_task.id] = active_task
+            try:
+                st_active, _, b_active = user.request("POST", "/api/tasks", {"prompt": "Crawl https://example.org"})
+                self.assertEqual(st_active, 429)
+                self.assertIn("active crawl in progress", b_active["error"])
+            finally:
+                with self.server.manager._lock:
+                    self.server.manager._tasks.pop(active_task.id, None)
 
-            # Mark first crawl completed and submit a second; third hits hourly cap (2/hour)
-            with self.server.manager._lock:
-                active_task.status = "succeeded"
-            st_ok, _, t2 = user.request("POST", "/api/tasks", {"prompt": "Crawl https://example.org"})
-            self.assertEqual(st_ok, 202)
-            with self.server.manager._lock:
-                t2_obj = self.server.manager._tasks.get(t2["id"])
-                if t2_obj:
-                    t2_obj.status = "succeeded"
+            # Hourly crawl cap: seed 2 completed crawls in DB for this session; 3rd hits hourly cap (2/hour)
+            now = time.time()
+            for idx in range(2):
+                self.server.manager.db.save_task(
+                    TaskRecord(
+                        id=f"{idx}" * 32,
+                        prompt="Crawl https://example.org",
+                        task_type="website_crawl",
+                        target_url="https://example.org/",
+                        status="succeeded",
+                        tool="site-crawler",
+                        created_at=now,
+                        session_id=sid,
+                    )
+                )
             st_hr, _, b_hr = user.request("POST", "/api/tasks", {"prompt": "Crawl https://example.net"})
             self.assertEqual(st_hr, 429)
             self.assertIn("Hourly crawl limit", b_hr["error"])

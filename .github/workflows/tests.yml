@@ -35,3 +35,34 @@ jobs:
         run: |
           coverage run -m unittest discover -s tests -v
           coverage report --fail-under=84
+
+  docker-smoke:
+    name: Docker non-root & health smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t mai-chat-smoke .
+
+      - name: Verify non-root UID and read-only app code
+        run: |
+          uid=$(docker run --rm --entrypoint id mai-chat-smoke -u)
+          test "$uid" = "10001"
+          docker run --rm --entrypoint sh mai-chat-smoke -c 'test ! -w /app/app/server.py'
+
+      - name: Start container and test /health and POST /api/threads
+        run: |
+          docker run -d --name mai-smoke -p 127.0.0.1:8000:8000 -e SESSION_SECRET=ci-smoke-secret mai-chat-smoke
+          trap 'docker rm -f mai-smoke >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/health || true)
+            if [ "$code" = "200" ]; then
+              break
+            fi
+            sleep 0.5
+          done
+          test "$code" = "200"
+          post_code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"title":"smoke"}' http://127.0.0.1:8000/api/threads)
+          test "$post_code" = "201"

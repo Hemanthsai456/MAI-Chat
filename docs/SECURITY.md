@@ -87,7 +87,22 @@ Cache-Control: no-store
 
 ---
 
-## 8. Implementation Limitations & Defense Boundaries
+## 8. What Sandbox v1 Does and Does Not Do
+
+MAI-Chat's Sandbox v1 (`app/runner.py`, `app/sandbox_launcher.py`, `Dockerfile`) provides **defense-in-depth process limits**, not a container-grade or kernel-level sandbox:
+
+- **What it does:**
+  - Runs the container as an unprivileged fixed-UID user (`maichat`, UID `10001`), with `/app` application code owned by `root` and read-only to `maichat`.
+  - On Linux, applies `umask(0o077)` and `RLIMIT_*` bounds (`RLIMIT_CPU`, `RLIMIT_AS`, `RLIMIT_NOFILE`, `RLIMIT_NPROC`, `RLIMIT_FSIZE`, `RLIMIT_CORE=0`) via a fail-closed pre-exec launcher (`app/sandbox_launcher.py`).
+  - Isolates each tool subprocess in its own process group (`start_new_session=True`), terminates the full process group (`SIGTERM` then `SIGKILL`) on timeout, cancel, `DELETE /api/session`, or shutdown, and kills the process if combined stdout/stderr exceeds `MAI_MAX_OUTPUT_BYTES`.
+  - Passes only an allowlisted environment (`CHILD_ENV_ALLOWLIST` + `MALLOC_ARENA_MAX=1`), sets `HOME`/`TMPDIR`/`TEMP`/`TMP` to a per-task `0700` temp directory deleted on exit, and runs Python with `-I`.
+- **What it does NOT do (including the same-UID limit):**
+  - **Same-UID limit:** The crawler subprocess runs as the **same Unix user (`10001`)** as the web server. Non-root prevents the process from modifying `/app` application code, **but does not stop a compromised crawler subprocess from reading the SQLite database file (`/app/data/mai_chat.db`) or `/proc/<server_pid>/environ` (which contains `SESSION_SECRET`).**
+  - Does not provide a kernel-level filesystem/namespace boundary (`nsjail`, `gVisor`, seccomp-bpf, Landlock) or network isolation beyond the SSRF and IP-pinning checks in `app/validation.py` and `tools/site_crawler.py`.
+
+---
+
+## 9. Implementation Limitations & Defense Boundaries
 
 Honest architectural disclosure of security boundaries:
 - **Subprocess Isolation vs. OS Sandboxing:** MAI-Chat enforces strict subprocess isolation (`shell=False`, argument list passing, restricted environment allowlist, working directory isolation in temporary folders). It does **not** claim to provide an OS-level hypervisor or container sandbox (e.g. Docker, gVisor, seccomp-bpf, Windows AppContainer).

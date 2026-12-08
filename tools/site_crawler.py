@@ -53,6 +53,7 @@ VERSION = "2.1.0"
 USER_AGENT = "BuildSprintSiteCrawler/2.1 (bounded security-hardened crawler; RFC 9309 compliant)"
 HTML_TYPES = frozenset({"text/html", "application/xhtml+xml", "text/plain"})
 MAX_BYTES = 1_500_000  # 1.5MB body cap
+MAX_CRAWL_BYTES = 5_000_000  # 5MB cumulative crawl byte cap
 EXCERPT_CHARS = 800
 MAX_REDIRECTS = 5
 SKIP_EXTENSIONS = (
@@ -705,6 +706,7 @@ def crawl(
     pages: list[dict] = []
     errors: list[dict] = []
     attempts = 0
+    total_crawl_bytes = 0
     crawl_start = time.monotonic()
 
     while queue and len(pages) < max_pages:
@@ -738,6 +740,12 @@ def crawl(
         if response["content_type"] not in HTML_TYPES:
             errors.append({"url": url, "error": f"skipped non-HTML content ({response['content_type']})"})
             continue
+
+        total_crawl_bytes += len(response["body"])
+        if total_crawl_bytes > MAX_CRAWL_BYTES:
+            log(f"Cumulative crawl byte cap ({MAX_CRAWL_BYTES} bytes) reached; returning partial results")
+            errors.append({"url": url, "error": f"partial, byte cap ({MAX_CRAWL_BYTES} bytes) reached"})
+            break
 
         parser = PageParser(response["final_url"])
         parser.feed(decode(response["body"], response["charset"]))

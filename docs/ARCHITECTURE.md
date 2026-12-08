@@ -96,11 +96,11 @@ MAI-Chat solves these issues through a strictly bounded, isolated, and internall
 
 ### 2.3 Approved CLI Registry & Runner (`app/registry.py` & `app/runner.py`)
 - **Tool Registry:** Central catalog (`app/registry.py`) holding tool metadata, script paths, and explicit argument specifications (`ArgumentSpec`). Enforces `required=True`, rejects missing values (`--flag=`), rejects duplicate flags, validates types and ranges, rejects unapproved flags and positional arguments, and verifies script paths reside in `tools/`.
-- **Subprocess Isolation:** Processes run with `sys.executable -I` (isolated mode), `shell=False`, and a stripped environment allowlist (`CHILD_ENV_ALLOWLIST`). API keys and testing bypass flags are strictly excluded from production child processes.
-- **Streaming Output Capture:** Standard pipes are drained chunk-by-chunk by daemon reader threads. Maximum output sizes are enforced *in-flight*, preventing memory exhaustion.
+- **Subprocess Isolation & Resource Limits:** Processes run with `sys.executable -I` (isolated mode), `shell=False`, a stripped environment allowlist (`CHILD_ENV_ALLOWLIST`, `MALLOC_ARENA_MAX=1`), and `HOME`/`TMPDIR` pointed at a per-task `0700` temp directory deleted on exit. On Linux, `app/sandbox_launcher.py` applies `umask(0o077)` and `RLIMIT_*` bounds (`MAI_RLIMIT_CPU_S`, `MAI_RLIMIT_AS_MB`, `MAI_RLIMIT_NOFILE`, `MAI_RLIMIT_NPROC`, `MAI_RLIMIT_FSIZE_MB`) before `execv`. Default worker pool size is `2` (`MAI_MAX_WORKERS=2`) to fit a 512 MB RAM budget.
+- **Streaming Output Capture:** Standard pipes are drained chunk-by-chunk by daemon reader threads. Combined stdout+stderr exceeding `MAI_MAX_OUTPUT_BYTES` (default 2 MB) immediately terminates the process group.
 - **Cross-Platform Process Tree Termination:**
   - On Windows: Uses `taskkill /F /T /PID <pid>` with `CREATE_NEW_PROCESS_GROUP` to ensure no orphaned child processes remain.
-  - On POSIX: Uses `os.killpg(os.getpgid(proc.pid), signal.SIGKILL)` with session detachment.
+  - On POSIX: Uses `os.killpg(os.getpgid(proc.pid), signal.SIGTERM)` followed by `SIGKILL` after a short grace period.
 
 ### 2.4 Persistent Storage & Versioned Migrations (`app/database.py`)
 - **SQLite Engine:** Persistent SQLite database configured with Write-Ahead Logging (`WAL`) and synchronous normal for high throughput and durability.

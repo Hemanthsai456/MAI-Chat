@@ -50,6 +50,7 @@ from .intent import IntentError, parse_intent, route_thread_message
 from .logging_config import configure_logging, redact_secrets
 from .metrics import metrics
 from .registry import list_tools
+from .runner import log_sandbox_platform_status
 from .sessions import (
     SESSION_ID_RE,
     build_clear_session_cookie,
@@ -351,6 +352,7 @@ def _apply_security_headers(response: Response, path: str) -> None:
 
 def create_app(manager: TaskManager) -> FastAPI:
     """Create a FastAPI application wired to the given TaskManager instance."""
+    log_sandbox_platform_status()
     session_secret = resolve_session_secret()
     manager.db.cleanup_expired_sessions()
     cleanup_lock = threading.Lock()
