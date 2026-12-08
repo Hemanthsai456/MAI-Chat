@@ -46,7 +46,19 @@ from .validation import ValidationError, validate_public_url
 
 log = logging.getLogger("buildsprint.tasks")
 
-CRAWL_TIMEOUT_S = float(os.environ.get("MAI_TASK_TIMEOUT_S", "90"))
+def _get_crawl_timeout_s() -> float:
+    raw = os.environ.get("MAI_CRAWL_TIMEOUT_S") or os.environ.get("MAI_TASK_TIMEOUT_S") or "120"
+    try:
+        val = float(raw)
+        if 10.0 <= val <= 300.0:
+            return val
+        log.warning("MAI_CRAWL_TIMEOUT_S=%s out of range [10, 300]; using default 120", raw)
+    except ValueError:
+        log.warning("Invalid MAI_CRAWL_TIMEOUT_S=%r; using default 120", raw)
+    return 120.0
+
+
+CRAWL_TIMEOUT_S = _get_crawl_timeout_s()
 MAX_TASKS_KEPT = 200
 DEFAULT_MAX_WORKERS = int(os.environ.get("MAI_MAX_WORKERS", "2"))
 DEFAULT_QUEUE_CAPACITY = int(os.environ.get("MAI_QUEUE_CAPACITY", "50"))
@@ -125,12 +137,16 @@ class Task:
 def crawler_args(intent: Intent) -> list[str]:
     """Build approved arguments for site-crawler tool from validated intent."""
     max_depth = intent.plan.max_depth if intent.plan else 2
+    follow_ext = getattr(intent.plan, "follow_external", True) if intent.plan else True
     args = [
         f"--url={intent.url}",
         f"--max-pages={intent.max_pages}",
         f"--max-depth={max_depth}",
         "--timeout=10",
         "--delay=0.3",
+        "--stream-ndjson=true",
+        "--max-output-bytes=2500000",
+        f"--follow-external={'true' if follow_ext else 'false'}",
     ]
     if intent.plan and intent.plan.extraction_fields:
         args.append(f"--extract-schema={','.join(intent.plan.extraction_fields)}")
@@ -806,14 +822,125 @@ class TaskManager:
                     f"{max_depth} link levels, {CRAWL_TIMEOUT_S}s limit)"
                 ),
             )
-            cli = run_approved_tool("site-crawler", crawler_args(task.intent), CRAWL_TIMEOUT_S, task.cancel_event)
+            ingested_pages: list[dict[str, Any]] = []
+            summary_holder: list[dict[str, Any] | None] = [None]
+            malformed_lines = [0]
+            evicted_pages = [0]
+            ingestion_stopped = [False]
+
+            def _on_stdout_line(line: str) -> None:
+                if ingestion_stopped[0] or task.cancel_event.is_set():
+                    ingestion_stopped[0] = True
+                    return
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    malformed_lines[0] += 1
+                    return
+                if not isinstance(obj, dict) or obj.get("schema_version") != 1:
+                    malformed_lines[0] += 1
+                    return
+
+                msg_type = obj.get("type")
+                if msg_type == "page":
+                    page = obj.get("page")
+                    if not isinstance(page, dict) or not isinstance(page.get("url"), str):
+                        malformed_lines[0] += 1
+                        return
+                    if task.session_id:
+                        stored, ev = self.db.save_crawl_page(
+                            page,
+                            task_id=task.id,
+                            thread_id=task.thread_id,
+                            session_id=task.session_id,
+                        )
+                        if not stored:
+                            # Session/thread deleted or task cancelled: stop ingesting
+                            if self.db.get_task(task.id) is None or task.cancel_event.is_set():
+                                ingestion_stopped[0] = True
+                                return
+                        evicted_pages[0] += ev
+
+                    light_page = {
+                        "url": page.get("final_url") or page["url"],
+                        "final_url": page.get("final_url") or page["url"],
+                        "canonical_url": page.get("canonical_url") or page.get("final_url") or page["url"],
+                        "host": page.get("host", ""),
+                        "origin": page.get("origin", "primary"),
+                        "depth": int(page.get("depth") or 0),
+                        "status_code": int(page.get("status_code") or page.get("status") or 200),
+                        "title": str(page.get("title") or ""),
+                        "meta_description": str(page.get("meta_description") or page.get("description") or ""),
+                        "headings": list(page.get("headings") or []),
+                        "word_count": int(page.get("word_count") or 0),
+                        "excerpt": str(page.get("excerpt") or "")[:800],
+                        "internal_links": list(page.get("internal_links") or []),
+                        "external_links": list(page.get("external_links") or []),
+                        "truncated": bool(page.get("truncated")),
+                    }
+                    ingested_pages.append(light_page)
+                elif msg_type == "summary":
+                    summary = obj.get("summary")
+                    if isinstance(summary, dict):
+                        summary_holder[0] = summary
+                    else:
+                        malformed_lines[0] += 1
+                else:
+                    malformed_lines[0] += 1
+
+            cli = run_approved_tool(
+                "site-crawler",
+                crawler_args(task.intent),
+                CRAWL_TIMEOUT_S,
+                task.cancel_event,
+                on_stdout_line=_on_stdout_line,
+            )
 
             self._set_stage(task, "execution_running", "completed", f"Subprocess finished with exit code {cli.exit_code}")
             self._set_stage(task, "output_captured", "completed", f"Captured stdout ({len(cli.stdout)} bytes) and stderr")
             self._update(task, note=f"Crawler exited with code {cli.exit_code} after {cli.duration_s}s")
 
             self._set_stage(task, "result_validated", "active", "Validating crawler JSON document")
-            if cli.output_limit_exceeded:
+            assembled_doc: dict[str, Any] | None = None
+            if ingested_pages or summary_holder[0] is not None:
+                s_doc = summary_holder[0] or {}
+                crawl_summary = dict(s_doc.get("crawl_summary") or {})
+                if malformed_lines[0]:
+                    crawl_summary["malformed_lines"] = malformed_lines[0]
+                if evicted_pages[0]:
+                    crawl_summary["evicted_pages"] = evicted_pages[0]
+                    crawl_summary["storage_eviction_note"] = (
+                        f"Evicted {evicted_pages[0]} oldest crawl page(s) due to storage cap."
+                    )
+                assembled_doc = {
+                    "crawler": s_doc.get("crawler") or {"name": "site_crawler", "version": "2.2.0"},
+                    "start_url": s_doc.get("start_url") or task.intent.url,
+                    "host": s_doc.get("host") or (urllib.parse.urlsplit(task.intent.url).hostname or "").lower(),
+                    "status": s_doc.get("status") or ("success" if ingested_pages else "failed"),
+                    "robots_txt": s_doc.get("robots_txt", ""),
+                    "pages": ingested_pages,
+                    "errors": list(s_doc.get("errors") or []),
+                    "structured_data": dict(s_doc.get("structured_data") or {}),
+                    "stats": dict(s_doc.get("stats") or {}),
+                    "partial": bool(s_doc.get("partial")),
+                    "partial_reason": s_doc.get("partial_reason"),
+                    "crawl_summary": crawl_summary,
+                }
+                if cli.timed_out or cli.cancelled or cli.output_limit_exceeded:
+                    if ingested_pages:
+                        assembled_doc["partial"] = True
+                        if not assembled_doc["partial_reason"]:
+                            assembled_doc["partial_reason"] = (
+                                "cancelled" if cli.cancelled else
+                                (f"timeout ({cli.timeout_s:.0f}s)" if cli.timed_out else "output cap")
+                            )
+                        crawl_summary["partial"] = True
+                        crawl_summary["partial_reason"] = assembled_doc["partial_reason"]
+                res = build_result(task.intent, cli, original_prompt=task.prompt, doc=assembled_doc)
+                self._set_stage(task, "result_validated", "completed", "Streamed NDJSON pages and summary verified")
+                if task.thread_id and ingested_pages:
+                    self.db.replace_thread_crawl_pages(task.thread_id, task.id, session_id=task.session_id)
+            elif cli.output_limit_exceeded:
                 res = build_message(FAILED, "error", "Task failed: tool output exceeded the safety byte limit.")
                 self._set_stage(task, "result_validated", "failed", "Tool output exceeded byte limit")
             else:
@@ -821,7 +948,7 @@ class TaskManager:
                 self._set_stage(task, "result_validated", "completed", "JSON schema and page structures verified")
 
             if task.thread_id:
-                self._handle_thread_crawl_result(task, res, cli)
+                self._handle_thread_crawl_result(task, res, cli, doc_override=assembled_doc)
 
             self._finish(task, res, exit_code=cli.exit_code, duration_s=cli.duration_s)
         except Exception:
@@ -963,7 +1090,13 @@ class TaskManager:
             log.exception("Followup task %s crashed unexpectedly", task.id)
             self._finish(task, build_message(FAILED, "error", "Follow-up task failed because of an internal error."))
 
-    def _handle_thread_crawl_result(self, task: Task, res: dict[str, Any], cli: Any | None) -> None:
+    def _handle_thread_crawl_result(
+        self,
+        task: Task,
+        res: dict[str, Any],
+        cli: Any | None,
+        doc_override: dict[str, Any] | None = None,
+    ) -> None:
         if not task.thread_id:
             return
         thread = self.db.get_thread(task.thread_id)
@@ -974,14 +1107,20 @@ class TaskManager:
         old_host = ctx.get("host") or ""
         status = res.get("task_status", "failed")
 
-        if status in (SUCCEEDED, PARTIAL) and cli and getattr(cli, "stdout", None):
+        if status in (SUCCEEDED, PARTIAL) and (doc_override is not None or (cli is not None and getattr(cli, "stdout", None))):
             try:
-                doc = parse_crawler_output(cli.stdout)
+                if doc_override is not None:
+                    doc = doc_override
+                else:
+                    assert cli is not None
+                    doc = parse_crawler_output(cli.stdout)
                 host = urllib.parse.urlsplit(task.intent.url).hostname or ""
                 ctx["target_url"] = task.intent.url
                 ctx["host"] = host
                 ctx["crawled_at"] = time.time()
                 ctx["crawl_doc"] = doc
+                if doc.get("crawl_summary") is not None:
+                    ctx["crawl_summary"] = doc["crawl_summary"]
             except Exception as exc:
                 log.warning("Could not store crawl_doc in thread context: %s", exc)
 

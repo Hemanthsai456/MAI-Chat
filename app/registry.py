@@ -175,16 +175,19 @@ register_tool(
     ApprovedTool(
         name="site-crawler",
         script=TOOLS_DIR / "site_crawler.py",
-        description="Bounded, polite, same-host website crawler with robots.txt enforcement and structured extraction.",
+        description="Bounded, polite, website crawler with robots.txt enforcement and structured extraction.",
         max_timeout_s=120.0,
-        max_output_bytes=2_000_000,
+        max_output_bytes=3_000_000,
         argument_specs={
             "--url": ArgumentSpec(flag="--url", required=True, description="Target starting URL (http/https)"),
-            "--max-pages": ArgumentSpec(flag="--max-pages", arg_type=int, min_value=1, max_value=10, default=5),
+            "--max-pages": ArgumentSpec(flag="--max-pages", arg_type=int, min_value=1, max_value=25, default=5),
             "--max-depth": ArgumentSpec(flag="--max-depth", arg_type=int, min_value=0, max_value=3, default=2),
             "--timeout": ArgumentSpec(flag="--timeout", arg_type=float, min_value=1.0, max_value=30.0, default=10.0),
             "--delay": ArgumentSpec(flag="--delay", arg_type=float, min_value=0.0, max_value=5.0, default=0.3),
             "--extract-schema": ArgumentSpec(flag="--extract-schema", arg_type=str, description="Comma-separated field names to extract"),
+            "--stream-ndjson": ArgumentSpec(flag="--stream-ndjson", allowed_values=("true", "false"), default="false"),
+            "--max-output-bytes": ArgumentSpec(flag="--max-output-bytes", arg_type=int, min_value=100_000, max_value=5_000_000, default=2_500_000),
+            "--follow-external": ArgumentSpec(flag="--follow-external", allowed_values=("true", "false"), default="true"),
         },
     )
 )

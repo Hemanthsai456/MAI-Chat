@@ -12,6 +12,7 @@ import os
 import sqlite3
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Generator
@@ -19,6 +20,35 @@ from typing import Any, Generator
 log = logging.getLogger("buildsprint.database")
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "mai_chat.db"
+
+_WARNED_ENV_VARS: set[str] = set()
+
+
+def _env_int_bounded(name: str, default: int, min_val: int, max_val: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        if name not in _WARNED_ENV_VARS:
+            _WARNED_ENV_VARS.add(name)
+            log.warning("Invalid integer for %s=%r; using default %d", name, raw, default)
+        return default
+    if val < min_val or val > max_val:
+        if name not in _WARNED_ENV_VARS:
+            _WARNED_ENV_VARS.add(name)
+            log.warning("%s=%d out of range [%d, %d]; using default %d", name, val, min_val, max_val, default)
+        return default
+    return val
+
+
+def get_session_max_page_text_bytes() -> int:
+    return _env_int_bounded("MAI_SESSION_MAX_PAGE_TEXT_BYTES", 5_000_000, 100_000, 50_000_000)
+
+
+def get_thread_max_page_text_bytes() -> int:
+    return _env_int_bounded("MAI_THREAD_MAX_PAGE_TEXT_BYTES", 2_000_000, 100_000, 20_000_000)
 
 
 @dataclass
@@ -182,11 +212,52 @@ def _migration_v4(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_session_id ON tasks(session_id)")
 
 
+def _migration_v5(conn: sqlite3.Connection) -> None:
+    """Version 5: Add crawl_pages table for full-text page storage with unique (task_id, final_url)."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS crawl_pages (
+            id            TEXT PRIMARY KEY,
+            task_id       TEXT NOT NULL,
+            thread_id     TEXT,
+            session_id    TEXT NOT NULL,
+            url           TEXT NOT NULL,
+            final_url     TEXT NOT NULL,
+            canonical_url TEXT,
+            host          TEXT NOT NULL,
+            origin        TEXT NOT NULL,
+            parent_url    TEXT,
+            depth         INTEGER NOT NULL,
+            status        INTEGER,
+            content_type  TEXT,
+            title         TEXT NOT NULL DEFAULT '',
+            description   TEXT NOT NULL DEFAULT '',
+            lang          TEXT NOT NULL DEFAULT '',
+            headings_json TEXT NOT NULL DEFAULT '[]',
+            text          TEXT NOT NULL DEFAULT '',
+            text_chars    INTEGER NOT NULL DEFAULT 0,
+            truncated     INTEGER NOT NULL DEFAULT 0,
+            content_hash  TEXT NOT NULL DEFAULT '',
+            js_suspected  INTEGER NOT NULL DEFAULT 0,
+            noindex       INTEGER NOT NULL DEFAULT 0,
+            fetched_at    REAL NOT NULL,
+            bytes         INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(task_id, final_url)
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_crawl_pages_session ON crawl_pages(session_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_crawl_pages_thread ON crawl_pages(thread_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_crawl_pages_task ON crawl_pages(task_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_crawl_pages_hash ON crawl_pages(content_hash)")
+
+
 MIGRATIONS = [
     (1, "Create base tasks table and indexes", _migration_v1),
     (2, "Add stages_json column for historical stage timeline persistence", _migration_v2),
     (3, "Add conversation threads and thread messages", _migration_v3),
     (4, "Add anonymous sessions table and session_id ownership columns", _migration_v4),
+    (5, "Add crawl_pages table for full-text page storage", _migration_v5),
 ]
 
 
@@ -704,12 +775,14 @@ class Database:
                     if not exists:
                         conn.execute("COMMIT")
                         return False
+                    conn.execute("DELETE FROM crawl_pages WHERE thread_id = ?", (thread_id,))
                     conn.execute("DELETE FROM thread_messages WHERE thread_id = ?", (thread_id,))
                     cursor = conn.execute(
                         "DELETE FROM threads WHERE id = ? AND session_id = ?",
                         (thread_id, session_id),
                     )
                 else:
+                    conn.execute("DELETE FROM crawl_pages WHERE thread_id = ?", (thread_id,))
                     conn.execute("DELETE FROM thread_messages WHERE thread_id = ?", (thread_id,))
                     cursor = conn.execute("DELETE FROM threads WHERE id = ?", (thread_id,))
                 conn.execute("COMMIT")
@@ -900,6 +973,7 @@ class Database:
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                conn.execute("DELETE FROM crawl_pages WHERE session_id = ?", (session_id,))
                 conn.execute(
                     "DELETE FROM thread_messages WHERE thread_id IN (SELECT id FROM threads WHERE session_id = ?)",
                     (session_id,),
@@ -927,6 +1001,10 @@ class Database:
                 if expired_ids:
                     placeholders = ",".join("?" for _ in expired_ids)
                     conn.execute(
+                        f"DELETE FROM crawl_pages WHERE session_id IN ({placeholders})",
+                        expired_ids,
+                    )
+                    conn.execute(
                         f"DELETE FROM thread_messages WHERE thread_id IN (SELECT id FROM threads WHERE session_id IN ({placeholders}))",
                         expired_ids,
                     )
@@ -943,7 +1021,10 @@ class Database:
                         expired_ids,
                     )
 
-                # Purge legacy pre-session rows (session_id IS NULL)
+                # Purge legacy pre-session rows (session_id IS NULL) and orphan crawl_pages
+                conn.execute(
+                    "DELETE FROM crawl_pages WHERE session_id IS NULL OR session_id NOT IN (SELECT id FROM sessions)"
+                )
                 conn.execute(
                     "DELETE FROM thread_messages WHERE thread_id IN (SELECT id FROM threads WHERE session_id IS NULL)"
                 )
@@ -955,3 +1036,225 @@ class Database:
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+
+    # ----- Crawl Pages Persistence & Caps ----------------------------------
+
+    @staticmethod
+    def _evict_oldest_pages(
+        conn: sqlite3.Connection,
+        scope_col: str,
+        scope_val: str,
+        cap_bytes: int,
+        prefer_exclude_task_id: str,
+    ) -> int:
+        evicted = 0
+        row = conn.execute(
+            f"SELECT COALESCE(SUM(LENGTH(CAST(text AS BLOB))), 0) AS total FROM crawl_pages WHERE {scope_col} = ?",
+            (scope_val,),
+        ).fetchone()
+        total = int(row["total"]) if row else 0
+        while total > cap_bytes:
+            victim = conn.execute(
+                f"""
+                SELECT id, LENGTH(CAST(text AS BLOB)) AS sz
+                FROM crawl_pages
+                WHERE {scope_col} = ?
+                ORDER BY (CASE WHEN task_id = ? THEN 1 ELSE 0 END) ASC, fetched_at ASC, id ASC
+                LIMIT 1
+                """,
+                (scope_val, prefer_exclude_task_id),
+            ).fetchone()
+            if victim is None:
+                break
+            conn.execute("DELETE FROM crawl_pages WHERE id = ?", (victim["id"],))
+            total -= int(victim["sz"] or 0)
+            evicted += 1
+        return evicted
+
+    def save_crawl_page(
+        self,
+        page: dict[str, Any],
+        *,
+        task_id: str,
+        thread_id: str | None,
+        session_id: str,
+    ) -> tuple[bool, int]:
+        """Persist a single crawled page atomically if the task/thread/session are still active.
+
+        Returns (stored, evicted_count).
+        """
+        if not session_id:
+            return False, 0
+
+        text_val = str(page.get("text") or "")
+        headings_raw = page.get("headings") or []
+        headings_json = json.dumps(headings_raw, ensure_ascii=False)
+        final_url = str(page.get("final_url") or page.get("url") or "")
+        if not final_url:
+            return False, 0
+
+        thread_cap = get_thread_max_page_text_bytes()
+        session_cap = get_session_max_page_text_bytes()
+
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone():
+                    conn.execute("COMMIT")
+                    return False, 0
+                if thread_id is not None:
+                    if not conn.execute(
+                        "SELECT 1 FROM threads WHERE id = ? AND session_id = ?",
+                        (thread_id, session_id),
+                    ).fetchone():
+                        conn.execute("COMMIT")
+                        return False, 0
+                task_row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                if task_row is not None and task_row["status"] == "cancelled":
+                    conn.execute("COMMIT")
+                    return False, 0
+
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO crawl_pages (
+                        id, task_id, thread_id, session_id, url, final_url, canonical_url,
+                        host, origin, parent_url, depth, status, content_type, title,
+                        description, lang, headings_json, text, text_chars, truncated,
+                        content_hash, js_suspected, noindex, fetched_at, bytes
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        uuid.uuid4().hex,
+                        task_id,
+                        thread_id,
+                        session_id,
+                        str(page.get("url") or final_url),
+                        final_url,
+                        str(page.get("canonical_url") or final_url),
+                        str(page.get("host") or ""),
+                        str(page.get("origin") or "primary"),
+                        page.get("parent_url"),
+                        int(page.get("depth") or 0),
+                        int(page.get("status_code") or page.get("status") or 200),
+                        str(page.get("content_type") or "text/html"),
+                        str(page.get("title") or ""),
+                        str(page.get("description") or page.get("meta_description") or ""),
+                        str(page.get("lang") or ""),
+                        headings_json,
+                        text_val,
+                        int(page["text_chars"]) if page.get("text_chars") is not None else len(text_val),
+                        1 if page.get("truncated") else 0,
+                        str(page.get("content_hash") or ""),
+                        1 if page.get("js_suspected") else 0,
+                        1 if page.get("noindex") else 0,
+                        float(page.get("fetched_at") or time.time()),
+                        int(page.get("bytes") or 0),
+                    ),
+                )
+                stored = cur.rowcount > 0
+                evicted = 0
+                if stored:
+                    if thread_id is not None:
+                        evicted += self._evict_oldest_pages(
+                            conn, "thread_id", thread_id, thread_cap, task_id
+                        )
+                    evicted += self._evict_oldest_pages(
+                        conn, "session_id", session_id, session_cap, task_id
+                    )
+                conn.execute("COMMIT")
+                return stored, evicted
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def replace_thread_crawl_pages(
+        self,
+        thread_id: str,
+        keep_task_id: str,
+        session_id: str | None = None,
+    ) -> int:
+        """Delete previous crawl pages for a thread once a newer crawl has stored >=1 page."""
+        with self._connection() as conn:
+            if session_id is not None:
+                cur = conn.execute(
+                    "DELETE FROM crawl_pages WHERE thread_id = ? AND session_id = ? AND task_id != ?",
+                    (thread_id, session_id, keep_task_id),
+                )
+            else:
+                cur = conn.execute(
+                    "DELETE FROM crawl_pages WHERE thread_id = ? AND task_id != ?",
+                    (thread_id, keep_task_id),
+                )
+            return int(cur.rowcount or 0)
+
+    @staticmethod
+    def _row_to_crawl_page(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            headings = json.loads(row["headings_json"])
+        except Exception:
+            headings = []
+        return {
+            "id": row["id"],
+            "task_id": row["task_id"],
+            "thread_id": row["thread_id"],
+            "session_id": row["session_id"],
+            "url": row["url"],
+            "final_url": row["final_url"],
+            "canonical_url": row["canonical_url"],
+            "host": row["host"],
+            "origin": row["origin"],
+            "parent_url": row["parent_url"],
+            "depth": row["depth"],
+            "status": row["status"],
+            "content_type": row["content_type"],
+            "title": row["title"],
+            "description": row["description"],
+            "lang": row["lang"],
+            "headings": headings,
+            "text": row["text"],
+            "text_chars": row["text_chars"],
+            "truncated": bool(row["truncated"]),
+            "content_hash": row["content_hash"],
+            "js_suspected": bool(row["js_suspected"]),
+            "noindex": bool(row["noindex"]),
+            "fetched_at": row["fetched_at"],
+            "bytes": row["bytes"],
+        }
+
+    def list_thread_crawl_pages(
+        self,
+        thread_id: str,
+        session_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch stored crawl pages for a thread, fail-closed on session_id."""
+        if not session_id:
+            return []
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM crawl_pages
+                WHERE thread_id = ? AND session_id = ?
+                ORDER BY fetched_at ASC, id ASC
+                """,
+                (thread_id, session_id),
+            ).fetchall()
+            return [self._row_to_crawl_page(r) for r in rows]
+
+    def list_task_crawl_pages(
+        self,
+        task_id: str,
+        session_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch stored crawl pages for a task, fail-closed on session_id."""
+        if not session_id:
+            return []
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM crawl_pages
+                WHERE task_id = ? AND session_id = ?
+                ORDER BY fetched_at ASC, id ASC
+                """,
+                (task_id, session_id),
+            ).fetchall()
+            return [self._row_to_crawl_page(r) for r in rows]

@@ -70,7 +70,12 @@ def parse_crawler_output(stdout: str) -> dict[str, Any]:
     return doc
 
 
-def build_result(intent: Intent, cli: CliResult, original_prompt: str | None = None) -> dict[str, Any]:
+def build_result(
+    intent: Intent,
+    cli: CliResult,
+    original_prompt: str | None = None,
+    doc: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     execution = {
         "tool": cli.tool,
         "args": cli.args,
@@ -82,6 +87,94 @@ def build_result(intent: Intent, cli: CliResult, original_prompt: str | None = N
         "stderr_truncated": getattr(cli, "stderr_truncated", False),
         "stderr_tail": cli.stderr[-STDERR_TAIL_CHARS:],
     }
+
+    if doc is not None:
+        pages = doc.get("pages") or []
+        if not pages:
+            if cli.cancelled:
+                return build_message(
+                    CANCELLED, "warning",
+                    "Cancelled by you. The crawler process was stopped, so no result is reported.",
+                    execution=execution,
+                )
+            if cli.timed_out:
+                return build_message(
+                    TIMED_OUT, "error",
+                    f"The crawler did not finish within {cli.timeout_s:.0f} seconds and was stopped. "
+                    "No result is reported for this run.",
+                    execution=execution,
+                )
+            if cli.output_limit_exceeded:
+                return build_message(
+                    FAILED, "error",
+                    "Task failed: tool output exceeded the safety byte limit.",
+                    execution=execution,
+                )
+            question = original_prompt or intent.describe()
+            intel = None
+            try:
+                intel = generate_intelligence(question, doc)
+            except Exception as exc:
+                log.warning("Intelligence generation on failed crawl encountered error: %s", exc)
+            return build_message(
+                FAILED, "error",
+                f"Task failed: {_failure_reason(doc, cli.exit_code)}.",
+                errors=doc.get("errors") or [],
+                execution=execution,
+                intelligence=intel,
+            )
+
+        question = original_prompt or intent.describe()
+        intel = None
+        try:
+            intel = generate_intelligence(question, doc)
+        except Exception as exc:
+            log.warning("Intelligence generation on streamed crawl encountered error: %s", exc)
+
+        is_partial = bool(
+            doc.get("partial")
+            or doc.get("errors")
+            or cli.timed_out
+            or cli.cancelled
+            or cli.output_limit_exceeded
+        )
+        partial_reason = doc.get("partial_reason")
+        if is_partial and not partial_reason:
+            if cli.cancelled:
+                partial_reason = "cancelled"
+            elif cli.timed_out:
+                partial_reason = f"timeout ({cli.timeout_s:.0f}s)"
+            elif cli.output_limit_exceeded:
+                partial_reason = "output cap"
+            elif doc.get("errors"):
+                partial_reason = "some pages failed"
+
+        payload = _payload(intent, SUCCEEDED, doc, execution, intelligence=intel)
+        if is_partial:
+            payload["partial"] = True
+            payload["partial_reason"] = partial_reason
+        if doc.get("crawl_summary") is not None:
+            payload["crawl_summary"] = doc["crawl_summary"]
+
+        pages_read = len(pages)
+        if is_partial:
+            kind = "warning"
+            banner = (
+                f"Task succeeded (partial: {partial_reason}): the crawler read {pages_read} page(s)."
+            )
+        else:
+            kind = "success"
+            banner = f"Task succeeded: the crawler read {pages_read} page(s) and returned valid JSON."
+        return build_message(
+            SUCCEEDED, kind, banner,
+            summary=payload["summary"],
+            payload=payload,
+            errors=doc.get("errors") or [],
+            execution=execution,
+            intelligence=intel,
+            partial=is_partial,
+            partial_reason=partial_reason,
+        )
 
     if cli.cancelled:
         return build_message(
@@ -162,6 +255,8 @@ def build_message(
     errors: list[dict] | None = None,
     execution: dict[str, Any] | None = None,
     intelligence: dict[str, Any] | None = None,
+    partial: bool = False,
+    partial_reason: str | None = None,
 ) -> dict[str, Any]:
     json_text = None
     if payload is not None:
@@ -176,6 +271,9 @@ def build_message(
         "errors": errors or [],
         "execution": execution or {},
     }
+    if partial:
+        msg["partial"] = True
+        msg["partial_reason"] = partial_reason
     if intelligence:
         msg["intelligence"] = intelligence
         msg["answer"] = intelligence.get("direct_answer")
@@ -228,6 +326,7 @@ def _payload(
                 "word_count": p["word_count"],
                 "excerpt": p["excerpt"],
                 "canonical_url": p.get("canonical_url", p["url"]),
+                "origin": p.get("origin", "primary"),
                 "internal_links_count": len(p.get("internal_links", [])),
                 "external_links_count": len(p.get("external_links", [])),
             }

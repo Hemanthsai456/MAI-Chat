@@ -97,7 +97,7 @@ class ThreadDatabaseTests(unittest.TestCase):
             with db._connection() as c:
                 cur = c.execute("SELECT version, description FROM schema_versions ORDER BY version ASC")
                 versions = [r["version"] for r in cur.fetchall()]
-                self.assertEqual(versions, [1, 2, 3, 4])
+                self.assertEqual(versions, [1, 2, 3, 4, 5])
 
                 # Check threads and thread_messages tables exist
                 cur = c.execute("SELECT name FROM sqlite_master WHERE type='table'")

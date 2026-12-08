@@ -23,7 +23,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .registry import _REGISTRY, ApprovedTool, get_tool  # noqa: F401
 
@@ -39,6 +39,7 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 TOOLS_DIR = PROJECT_DIR / "tools"
 SANDBOX_LAUNCHER = Path(__file__).resolve().parent / "sandbox_launcher.py"
 MAX_CAPTURE_BYTES = 2_000_000
+MAX_LINE_BYTES = 1_000_000
 
 DEFAULT_RLIMIT_CPU_S = 60
 DEFAULT_RLIMIT_AS_MB = 160
@@ -113,15 +114,36 @@ class CliResult:
 class _StreamCapture(threading.Thread):
     """Thread that reads a process stream incrementally up to a strict byte limit."""
 
-    def __init__(self, stream, limit_bytes: int) -> None:
+    def __init__(
+        self,
+        stream,
+        limit_bytes: int,
+        on_line: Callable[[str], None] | None = None,
+        max_line_bytes: int = MAX_LINE_BYTES,
+    ) -> None:
         super().__init__(daemon=True)
         self.stream = stream
         self.limit_bytes = limit_bytes
+        self.on_line = on_line
+        self.max_line_bytes = max_line_bytes
         self.buffer = bytearray()
         self.truncated = False
         self.total_bytes_read = 0
 
+    def _emit_line(self, raw_line: bytes) -> None:
+        if self.on_line is None:
+            return
+        stripped = raw_line.rstrip(b"\r\n")
+        if not stripped:
+            return
+        if len(stripped) > self.max_line_bytes:
+            self.on_line("__OVERSIZED_LINE__")
+            return
+        self.on_line(stripped.decode("utf-8", errors="replace"))
+
     def run(self) -> None:
+        line_buf = bytearray()
+        dropping_oversized = False
         try:
             chunk_size = 4096
             while True:
@@ -129,11 +151,40 @@ class _StreamCapture(threading.Thread):
                 if not chunk:
                     break
                 self.total_bytes_read += len(chunk)
-                remaining = self.limit_bytes - len(self.buffer)
-                if remaining > 0:
-                    self.buffer.extend(chunk[:remaining])
-                if len(self.buffer) >= self.limit_bytes and len(chunk) > remaining:
-                    self.truncated = True
+                if self.on_line is not None:
+                    start = 0
+                    while True:
+                        nl = chunk.find(b"\n", start)
+                        if nl == -1:
+                            part = chunk[start:]
+                            if not dropping_oversized:
+                                if len(line_buf) + len(part) > self.max_line_bytes:
+                                    dropping_oversized = True
+                                    line_buf.clear()
+                                else:
+                                    line_buf.extend(part)
+                            break
+                        part = chunk[start : nl + 1]
+                        if dropping_oversized:
+                            self.on_line("__OVERSIZED_LINE__")
+                            dropping_oversized = False
+                        else:
+                            line_buf.extend(part)
+                            self._emit_line(bytes(line_buf))
+                            line_buf.clear()
+                        start = nl + 1
+                else:
+                    remaining = self.limit_bytes - len(self.buffer)
+                    if remaining > 0:
+                        self.buffer.extend(chunk[:remaining])
+                    if len(self.buffer) >= self.limit_bytes and len(chunk) > remaining:
+                        self.truncated = True
+            if self.on_line is not None:
+                if dropping_oversized:
+                    self.on_line("__OVERSIZED_LINE__")
+                elif line_buf:
+                    self._emit_line(bytes(line_buf))
+                    line_buf.clear()
         except (ValueError, OSError):
             pass
         finally:
@@ -193,6 +244,7 @@ def run_approved_tool(
     timeout_s: float,
     cancel_event: threading.Event | None = None,
     max_output_bytes: int | None = None,
+    on_stdout_line: Callable[[str], None] | None = None,
 ) -> CliResult:
     """Run an approved tool with bounded execution and streaming output capture."""
     tool = get_tool(name)
@@ -204,11 +256,12 @@ def run_approved_tool(
 
     validated_args = tool.validate_args(args)
     timeout = min(max(float(timeout_s), 1.0), tool.max_timeout_s)
-    effective_max_output = (
-        max_output_bytes
-        if max_output_bytes is not None
-        else _env_int("MAI_MAX_OUTPUT_BYTES", MAX_CAPTURE_BYTES)
-    )
+    if max_output_bytes is not None:
+        effective_max_output = max_output_bytes
+    elif "MAI_MAX_OUTPUT_BYTES" in os.environ:
+        effective_max_output = _env_int("MAI_MAX_OUTPUT_BYTES", tool.max_output_bytes)
+    else:
+        effective_max_output = tool.max_output_bytes
 
     target_argv = [sys.executable, "-I", str(tool.script), *validated_args]
     if HAS_RESOURCE_LIMITS:
@@ -241,6 +294,9 @@ def run_approved_tool(
     for key in CHILD_ENV_ALLOWLIST:
         if key in os.environ:
             env[key] = os.environ[key]
+    for key, val in os.environ.items():
+        if key.startswith("MAI_CRAWL_"):
+            env[key] = val
     env["HOME"] = workdir
     env["TMPDIR"] = workdir
     env["TEMP"] = workdir
@@ -297,7 +353,7 @@ def run_approved_tool(
 
         proc = subprocess.Popen(argv, **popen_kwargs)
 
-        stdout_capture = _StreamCapture(proc.stdout, effective_max_output)
+        stdout_capture = _StreamCapture(proc.stdout, effective_max_output, on_line=on_stdout_line)
         stderr_capture = _StreamCapture(proc.stderr, effective_max_output)
         stdout_capture.start()
         stderr_capture.start()

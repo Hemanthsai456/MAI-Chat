@@ -32,6 +32,7 @@ Exit Codes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -41,24 +42,28 @@ import socket
 import ssl
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from collections import deque
 from html.parser import HTMLParser
-from typing import Any
+from typing import Any, Callable
 from urllib.robotparser import RobotFileParser
 
-VERSION = "2.1.0"
-USER_AGENT = "BuildSprintSiteCrawler/2.1 (bounded security-hardened crawler; RFC 9309 compliant)"
+VERSION = "2.2.0"
+USER_AGENT = "MAI-Chat-Crawler/2.2 (+https://github.com/Hemanthsai456/MAI-Chat; polite bounded crawler)"
 HTML_TYPES = frozenset({"text/html", "application/xhtml+xml", "text/plain"})
 MAX_BYTES = 1_500_000  # 1.5MB body cap
 MAX_CRAWL_BYTES = 5_000_000  # 5MB cumulative crawl byte cap
 EXCERPT_CHARS = 800
 MAX_REDIRECTS = 5
+DOC_EXTENSIONS = (".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".csv", ".zip")
 SKIP_EXTENSIONS = (
     ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".zip", ".gz",
     ".tar", ".mp3", ".mp4", ".css", ".js", ".xml", ".json", ".woff", ".woff2", ".ttf",
+    ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".csv",
 )
 EXIT_OK, EXIT_BLOCKED, EXIT_FAILED = 0, 3, 4
 
@@ -84,6 +89,47 @@ class SecurityError(urllib.error.URLError):
     """Raised when an outbound connection attempt violates SSRF/DNS-rebinding policy."""
 
 
+_WARNED_ENV: set[str] = set()
+
+
+def _env_int(name: str, default: int, min_val: int, max_val: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        if name not in _WARNED_ENV:
+            _WARNED_ENV.add(name)
+            log(f"Invalid integer for {name}={raw!r}; using default {default}")
+        return default
+    if val < min_val or val > max_val:
+        if name not in _WARNED_ENV:
+            _WARNED_ENV.add(name)
+            log(f"{name}={val} out of range [{min_val}, {max_val}]; using default {default}")
+        return default
+    return val
+
+
+def _env_float(name: str, default: float, min_val: float, max_val: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        if name not in _WARNED_ENV:
+            _WARNED_ENV.add(name)
+            log(f"Invalid float for {name}={raw!r}; using default {default}")
+        return default
+    if val < min_val or val > max_val:
+        if name not in _WARNED_ENV:
+            _WARNED_ENV.add(name)
+            log(f"{name}={val} out of range [{min_val}, {max_val}]; using default {default}")
+        return default
+    return val
+
+
 def log(message: str) -> None:
     """Log to stderr so stdout remains purely machine-readable JSON."""
     print(f"[site_crawler] {message}", file=sys.stderr, flush=True)
@@ -91,6 +137,39 @@ def log(message: str) -> None:
 
 def squash(text: str) -> str:
     return " ".join(text.split())
+
+
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def normalize_page_text(raw_text: str) -> str:
+    """Normalize unicode, strip control chars, and preserve paragraph newlines."""
+    cleaned = _CTRL_RE.sub("", unicodedata.normalize("NFKC", raw_text))
+    lines: list[str] = []
+    blank_pending = False
+    for raw_line in cleaned.splitlines():
+        line = " ".join(raw_line.split())
+        if line:
+            if blank_pending and lines:
+                lines.append("")
+            lines.append(line)
+            blank_pending = False
+        else:
+            blank_pending = True
+    return "\n".join(lines).strip()
+
+
+def truncate_text_bounded(text: str, max_chars: int, max_utf8_bytes: int) -> tuple[str, bool]:
+    """Truncate text by both character count and UTF-8 byte length cleanly."""
+    truncated = False
+    if len(text) > max_chars:
+        text = text[:max_chars]
+        truncated = True
+    encoded = text.encode("utf-8")
+    if len(encoded) > max_utf8_bytes:
+        text = encoded[:max_utf8_bytes].decode("utf-8", errors="ignore")
+        truncated = True
+    return text, truncated
 
 
 def private_targets_allowed() -> bool:
@@ -344,9 +423,11 @@ def build_safe_opener(allowed_host: str, same_host_only: bool = True) -> urllib.
 # ---------------------------------------------------------------------------
 
 class PageParser(HTMLParser):
-    """Comprehensive HTML parser: metadata, all headings H1-H6, links, and readable text."""
+    """Comprehensive HTML parser: metadata, headings H1-H6 with position, links, robots, and structured text."""
 
-    IGNORED = frozenset({"script", "style", "noscript", "template", "svg", "header", "footer", "nav"})
+    IGNORED = frozenset({"script", "style", "noscript", "template", "svg", "header", "footer", "nav", "aside"})
+    BLOCK_TAGS = frozenset({"p", "div", "section", "article", "main", "li", "tr", "blockquote", "pre", "h1", "h2", "h3", "h4", "h5", "h6"})
+    VOID_TAGS = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"})
 
     def __init__(self, base_url: str) -> None:
         super().__init__(convert_charrefs=True)
@@ -355,47 +436,101 @@ class PageParser(HTMLParser):
         self.meta_description = ""
         self.meta_keywords = ""
         self.canonical_url = ""
-        self.headings: list[dict] = []
+        self.lang = ""
+        self.meta_charset = ""
+        self.noindex = False
+        self.nofollow = False
+        self.script_count = 0
+        self.spa_marker = False
+        self.headings: list[dict[str, Any]] = []
         self.internal_links: list[str] = []
         self.external_links: list[str] = []
+        self.document_links: list[dict[str, str]] = []
         self.text_parts: list[str] = []
+        self._text_len = 0
 
         self._skip = 0
+        self._hidden_stack: list[str] = []
         self._in_title = False
         self._heading_tag: str | None = None
         self._heading_buf: list[str] = []
+        self._heading_pos = 0
 
         base_parts = urllib.parse.urlsplit(base_url)
         self.base_host = (base_parts.hostname or "").lower()
 
+    def _is_skipped(self) -> bool:
+        return self._skip > 0 or bool(self._hidden_stack)
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
         a = {key.lower(): (value or "") for key, value in attrs}
 
-        if tag in self.IGNORED:
+        if tag_l == "html" and not self.lang and a.get("lang"):
+            self.lang = a["lang"].strip()[:32]
+
+        if tag_l == "script":
+            self.script_count += 1
+
+        if a.get("id", "").lower() in ("root", "app", "__next"):
+            self.spa_marker = True
+
+        if tag_l in self.IGNORED:
             self._skip += 1
             return
 
-        if tag == "title":
+        if tag_l not in self.VOID_TAGS and ("hidden" in a or a.get("aria-hidden", "").strip().lower() == "true"):
+            self._hidden_stack.append(tag_l)
+            return
+
+        if self._is_skipped():
+            return
+
+        if tag_l == "br":
+            self.text_parts.append("\n")
+            self._text_len += 1
+        elif tag_l in self.BLOCK_TAGS:
+            self.text_parts.append("\n\n")
+            self._text_len += 2
+
+        if tag_l == "title":
             self._in_title = True
-        elif tag == "meta":
+        elif tag_l == "meta":
+            if a.get("charset") and not self.meta_charset:
+                self.meta_charset = a["charset"].strip()
             name = a.get("name", "").lower()
             prop = a.get("property", "").lower()
+            http_equiv = a.get("http-equiv", "").lower()
             content = a.get("content", "").strip()
+            if http_equiv == "content-type" and "charset=" in content.lower() and not self.meta_charset:
+                self.meta_charset = content.lower().split("charset=", 1)[1].split(";", 1)[0].strip()
             if (name == "description" or prop == "og:description") and not self.meta_description:
                 self.meta_description = content
             elif name == "keywords" and not self.meta_keywords:
                 self.meta_keywords = content
-        elif tag == "link":
+            elif name == "robots":
+                directives = {d.strip().lower() for d in content.replace(";", ",").split(",")}
+                if "noindex" in directives or "none" in directives:
+                    self.noindex = True
+                if "nofollow" in directives or "none" in directives:
+                    self.nofollow = True
+        elif tag_l == "link":
             rel = a.get("rel", "").lower()
             href = a.get("href", "").strip()
             if rel == "canonical" and href:
                 self.canonical_url = href
-        elif tag == "a" and a.get("href"):
+        elif tag_l == "a" and a.get("href"):
             raw_href = a["href"].strip()
             try:
                 abs_url, _ = urllib.parse.urldefrag(urllib.parse.urljoin(self.base_url, raw_href))
                 parts = urllib.parse.urlsplit(abs_url)
-                if parts.scheme in ("http", "https") and parts.hostname:
+                if parts.scheme.lower() in ("http", "https") and parts.hostname:
+                    path_l = parts.path.lower()
+                    matched_doc = next((ext for ext in DOC_EXTENSIONS if path_l.endswith(ext)), None)
+                    if matched_doc:
+                        if len(self.document_links) < 50 and not any(d["url"] == abs_url for d in self.document_links):
+                            self.document_links.append({"url": abs_url, "type": matched_doc.lstrip(".")})
+                        return
                     link_host = parts.hostname.lower()
                     if link_host == self.base_host:
                         if abs_url not in self.internal_links and len(self.internal_links) < 100:
@@ -405,30 +540,38 @@ class PageParser(HTMLParser):
                             self.external_links.append(abs_url)
             except Exception:
                 pass
-        elif tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
-            self._heading_tag = tag
+        elif tag_l in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            self._heading_tag = tag_l
             self._heading_buf = []
+            self._heading_pos = self._text_len
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in self.IGNORED:
+        tag_l = tag.lower()
+        if tag_l in self.IGNORED:
             self._skip = max(0, self._skip - 1)
-        elif tag == "title":
+        elif self._hidden_stack and tag_l == self._hidden_stack[-1]:
+            self._hidden_stack.pop()
+        elif tag_l == "title":
             self._in_title = False
-        elif tag == self._heading_tag:
+        elif tag_l == self._heading_tag:
             text = squash("".join(self._heading_buf))
             if text and len(self.headings) < 40:
-                self.headings.append({"level": int(tag[1]), "text": text})
+                self.headings.append({"level": int(tag_l[1]), "text": text, "pos": self._heading_pos})
             self._heading_tag = None
+        if tag_l in self.BLOCK_TAGS and not self._is_skipped():
+            self.text_parts.append("\n\n")
+            self._text_len += 2
 
     def handle_data(self, data: str) -> None:
         if self._in_title:
             self.title += data
             return
-        if self._skip:
+        if self._is_skipped():
             return
         if self._heading_tag:
             self._heading_buf.append(data)
         self.text_parts.append(data)
+        self._text_len += len(data)
 
 
 def canonical(url: str) -> str:
@@ -474,6 +617,20 @@ def next_url(base_url: str, href: str, host: str) -> str | None:
     return canonical(absolute)
 
 
+def _bounded_decompress(raw: bytes, encoding: str, max_bytes: int) -> tuple[bytes, bool]:
+    """Decompress gzip/deflate response bodies up to max_bytes without bomb risk."""
+    enc = encoding.strip().lower()
+    if enc not in ("gzip", "x-gzip", "deflate"):
+        return raw[:max_bytes], len(raw) > max_bytes
+    wbits = 16 + zlib.MAX_WBITS if "gzip" in enc else zlib.MAX_WBITS
+    try:
+        dec = zlib.decompressobj(wbits)
+        out = dec.decompress(raw, max_bytes + 1)
+        return out[:max_bytes], len(out) > max_bytes
+    except zlib.error:
+        return raw[:max_bytes], len(raw) > max_bytes
+
+
 def fetch(url: str, host: str, timeout: float, same_host_only: bool = True) -> dict:
     """Fetch URL using the IP-pinned safe opener."""
     opener = build_safe_opener(host, same_host_only=same_host_only)
@@ -482,23 +639,37 @@ def fetch(url: str, host: str, timeout: float, same_host_only: bool = True) -> d
         headers={
             "User-Agent": USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,text/plain;q=0.8,*/*;q=0.5",
+            "Accept-Encoding": "gzip, deflate",
         },
     )
     with opener.open(request, timeout=timeout) as response:
-        body = response.read(MAX_BYTES + 1)
+        raw_body = response.read(MAX_BYTES + 1)
+        content_encoding = response.headers.get("Content-Encoding", "")
+        body, decomp_trunc = _bounded_decompress(raw_body, content_encoding, MAX_BYTES)
+        x_robots = response.headers.get("X-Robots-Tag", "")
         return {
             "final_url": response.geturl(),
             "status_code": getattr(response, "status", 200),
             "content_type": response.headers.get_content_type(),
             "charset": response.headers.get_content_charset(),
+            "x_robots_tag": x_robots,
             "body": body[:MAX_BYTES],
-            "truncated": len(body) > MAX_BYTES,
+            "raw_bytes": len(raw_body[:MAX_BYTES]),
+            "truncated": len(raw_body) > MAX_BYTES or decomp_trunc,
         }
 
 
+_META_CHARSET_RE = re.compile(rb'<meta[^>]+charset=["\']?\s*([A-Za-z0-9._-]+)', re.IGNORECASE)
+
+
 def decode(body: bytes, charset: str | None) -> str:
+    enc = charset
+    if not enc:
+        m = _META_CHARSET_RE.search(body[:4096])
+        if m:
+            enc = m.group(1).decode("ascii", errors="ignore")
     try:
-        return body.decode(charset or "utf-8", errors="replace")
+        return body.decode(enc or "utf-8", errors="replace")
     except LookupError:
         return body.decode("utf-8", errors="replace")
 
@@ -602,8 +773,24 @@ def crawl(
     timeout: float,
     delay: float,
     schema_fields: list[str] | None = None,
-    max_total_duration: float = 90.0,
+    max_total_duration: float | None = None,
+    on_page: Callable[[dict[str, Any]], bool] | None = None,
 ) -> dict:
+    wall_deadline_s = (
+        max_total_duration
+        if max_total_duration is not None
+        else _env_float("MAI_CRAWL_WALL_DEADLINE_S", 100.0, 10.0, 280.0)
+    )
+    max_text_chars = _env_int("MAI_CRAWL_MAX_PAGE_TEXT_CHARS", 60_000, 1_000, 200_000)
+    max_text_bytes = _env_int("MAI_CRAWL_MAX_PAGE_TEXT_BYTES", 120_000, 2_000, 500_000)
+    skipped_counts: dict[str, int] = {
+        "robots": 0,
+        "scope": 0,
+        "cap": 0,
+        "duplicate": 0,
+        "type": 0,
+        "error": 0,
+    }
     try:
         start = urllib.parse.urlsplit(start_url)
     except ValueError as exc:
@@ -701,49 +888,65 @@ def crawl(
         }
 
     first = canonical(start_url)
-    queue: deque[tuple[str, int]] = deque([(first, 0)])
+    queue: deque[tuple[str, int, str | None]] = deque([(first, 0, None)])
     seen = {first}
+    seen_canonicals: set[str] = set()
+    seen_hashes: set[str] = set()
     pages: list[dict] = []
+    light_pages: list[dict] = []
     errors: list[dict] = []
     attempts = 0
+    pages_fetched = 0
     total_crawl_bytes = 0
     crawl_start = time.monotonic()
+    partial = False
+    partial_reason: str | None = None
 
-    while queue and len(pages) < max_pages:
-        if time.monotonic() - crawl_start >= max_total_duration:
-            log(f"Crawl total duration cap ({max_total_duration}s) reached; returning partial results")
+    while queue and pages_fetched < max_pages:
+        if time.monotonic() - crawl_start >= wall_deadline_s:
+            log(f"Crawl wall-clock deadline ({wall_deadline_s}s) reached; returning partial results")
+            partial = True
+            partial_reason = "wall-clock deadline"
             break
 
-        url, depth = queue.popleft()
+        url, depth, parent_url = queue.popleft()
         if not robots.can_fetch(USER_AGENT, url):
+            skipped_counts["robots"] += 1
             errors.append({"url": url, "error": "disallowed by robots.txt"})
             continue
 
         attempts += 1
-        log(f"fetching page {len(pages) + 1}/{max_pages} (depth {depth}): {url}")
+        log(f"fetching page {pages_fetched + 1}/{max_pages} (depth {depth}): {url}")
         try:
             response = fetch(url, host, timeout, same_host_only=True)
         except urllib.error.HTTPError as exc:
+            skipped_counts["error"] += 1
             errors.append({"url": url, "error": f"HTTP {exc.code}"})
             continue
         except SecurityError as exc:
+            skipped_counts["scope"] += 1
             errors.append({"url": url, "error": f"Security restriction: {exc}"})
             continue
         except (OSError, http.client.HTTPException, ValueError) as exc:
+            skipped_counts["error"] += 1
             errors.append({"url": url, "error": f"request failed: {getattr(exc, 'reason', exc)}"})
             continue
 
         final_host = (urllib.parse.urlsplit(response["final_url"]).hostname or "").lower()
         if final_host != host:
+            skipped_counts["scope"] += 1
             errors.append({"url": url, "error": f"redirected off-site to {response['final_url']}"})
             continue
         if response["content_type"] not in HTML_TYPES:
+            skipped_counts["type"] += 1
             errors.append({"url": url, "error": f"skipped non-HTML content ({response['content_type']})"})
             continue
 
         total_crawl_bytes += len(response["body"])
         if total_crawl_bytes > MAX_CRAWL_BYTES:
             log(f"Cumulative crawl byte cap ({MAX_CRAWL_BYTES} bytes) reached; returning partial results")
+            partial = True
+            partial_reason = f"byte cap ({MAX_CRAWL_BYTES} bytes)"
             errors.append({"url": url, "error": f"partial, byte cap ({MAX_CRAWL_BYTES} bytes) reached"})
             break
 
@@ -751,63 +954,122 @@ def crawl(
         parser.feed(decode(response["body"], response["charset"]))
         parser.close()
 
-        text = squash(" ".join(parser.text_parts))
-        word_count = len(text.split())
+        # Combine meta robots and X-Robots-Tag
+        x_robots_raw = (response.get("x_robots_tag") or "").lower()
+        x_directives = {d.strip() for d in x_robots_raw.replace(";", ",").split(",") if d.strip()}
+        is_noindex = parser.noindex or ("noindex" in x_directives) or ("none" in x_directives)
+        is_nofollow = parser.nofollow or ("nofollow" in x_directives) or ("none" in x_directives)
 
+        raw_text = normalize_page_text("".join(parser.text_parts))
+        full_text, text_truncated = truncate_text_bounded(raw_text, max_text_chars, max_text_bytes)
+        flat_text = squash(full_text)
+        word_count = len(flat_text.split())
+        content_hash = hashlib.sha256(full_text.encode("utf-8")).hexdigest()
+        canon_url = canonical(parser.canonical_url or response["final_url"])
+
+        if (canon_url in seen_canonicals or content_hash in seen_hashes) and pages_fetched > 0:
+            skipped_counts["duplicate"] += 1
+            continue
+        seen_canonicals.add(canon_url)
+        seen_hashes.add(content_hash)
+
+        js_suspected = len(full_text) < 200 and (parser.script_count >= 3 or parser.spa_marker)
         page_record = {
-            "url": response["final_url"],
+            "url": url,
+            "final_url": response["final_url"],
+            "canonical_url": canon_url,
+            "host": final_host,
+            "origin": "primary",
+            "parent_url": parent_url,
             "depth": depth,
             "status_code": response["status_code"],
+            "content_type": response["content_type"],
             "title": squash(parser.title),
             "meta_description": squash(parser.meta_description),
             "meta_keywords": squash(parser.meta_keywords),
-            "canonical_url": parser.canonical_url or response["final_url"],
+            "lang": parser.lang,
             "headings": parser.headings,
+            "text": full_text,
+            "text_chars": len(full_text),
             "word_count": word_count,
-            "excerpt": text[:EXCERPT_CHARS],
+            "excerpt": flat_text[:EXCERPT_CHARS],
+            "content_hash": content_hash,
+            "js_suspected": js_suspected,
+            "noindex": is_noindex,
+            "fetched_at": time.time(),
+            "bytes": int(response.get("raw_bytes") or len(response["body"])),
             "internal_links": parser.internal_links,
             "external_links": parser.external_links,
+            "document_links": parser.document_links,
             "links_found": len(parser.internal_links) + len(parser.external_links),
-            "truncated": response["truncated"],
+            "truncated": bool(response["truncated"] or text_truncated),
         }
-        pages.append(page_record)
 
-        if depth < max_depth:
+        if on_page is not None:
+            keep_going = on_page(page_record)
+            if not keep_going:
+                partial = True
+                partial_reason = "output budget"
+                break
+            light_pages.append({
+                "title": page_record["title"],
+                "excerpt": page_record["excerpt"],
+                "headings": page_record["headings"],
+            })
+        else:
+            pages.append(page_record)
+            light_pages.append(page_record)
+
+        pages_fetched += 1
+
+        if depth < max_depth and not is_nofollow:
             for href in parser.internal_links:
                 candidate = next_url(response["final_url"], href, host)
                 if candidate and candidate not in seen:
                     seen.add(candidate)
-                    queue.append((candidate, depth + 1))
+                    queue.append((candidate, depth + 1, response["final_url"]))
 
-        if queue and len(pages) < max_pages and delay > 0:
+        if queue and pages_fetched < max_pages and delay > 0:
             time.sleep(delay)
 
     structured_data = {}
     if schema_fields:
-        structured_data = extract_structured_fields(pages, schema_fields)
+        structured_data = extract_structured_fields(light_pages, schema_fields)
 
     return {
         "blocked": False,
         "pages": pages,
+        "pages_fetched": pages_fetched,
         "errors": errors,
         "attempts": attempts,
         "robots_note": robots_note,
         "structured_data": structured_data,
+        "skipped_counts": skipped_counts,
+        "partial": partial,
+        "partial_reason": partial_reason,
+        "hosts": [host] if pages_fetched > 0 else [],
     }
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Bounded, same-host website crawler that prints JSON.")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    parser = argparse.ArgumentParser(description="Bounded, website crawler that prints JSON.")
     parser.add_argument("--url", required=True, help="absolute http(s) URL to start from")
-    parser.add_argument("--max-pages", type=int, default=5, help="1-10 (default 5)")
+    parser.add_argument("--max-pages", type=int, default=5, help="1-25 (default 5)")
     parser.add_argument("--max-depth", type=int, default=2, help="0-3 link levels (default 2)")
     parser.add_argument("--timeout", type=float, default=10.0, help="per-request seconds, 1-30")
     parser.add_argument("--delay", type=float, default=0.3, help="politeness delay between pages (0-5s)")
     parser.add_argument("--extract-schema", type=str, default="", help="comma-separated fields to extract")
+    parser.add_argument("--stream-ndjson", type=str, default="false", choices=("true", "false"))
+    parser.add_argument("--max-output-bytes", type=int, default=0, help="cumulative stdout JSON byte budget")
+    parser.add_argument("--follow-external", type=str, default="true", choices=("true", "false"))
     args = parser.parse_args(argv)
 
-    if not 1 <= args.max_pages <= 10:
-        parser.error("--max-pages must be between 1 and 10")
+    if not 1 <= args.max_pages <= 25:
+        parser.error("--max-pages must be between 1 and 25")
     if not 0 <= args.max_depth <= 3:
         parser.error("--max-depth must be between 0 and 3")
     if not 1 <= args.timeout <= 30:
@@ -824,8 +1086,29 @@ def main(argv: list[str] | None = None) -> int:
         if args.extract_schema
         else []
     )
+    stream_ndjson = args.stream_ndjson == "true"
+    default_budget = _env_int("MAI_CRAWL_MAX_EMITTED_BYTES", 2_500_000, 100_000, 5_000_000)
+    max_emitted_bytes = args.max_output_bytes if args.max_output_bytes > 0 else default_budget
 
     started = time.monotonic()
+    emitted_bytes = [0]
+    summary_reserve = 32_768  # Reserve room for final summary line
+
+    def _emit_ndjson_page(page_record: dict[str, Any]) -> bool:
+        line = json.dumps(
+            {"schema_version": 1, "type": "page", "page": page_record},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ) + "\n"
+        line_bytes = len(line.encode("utf-8"))
+        if emitted_bytes[0] + line_bytes + summary_reserve > max_emitted_bytes:
+            log(f"Cumulative emitted-bytes budget ({max_emitted_bytes} bytes) reached; stopping cleanly")
+            return False
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        emitted_bytes[0] += line_bytes
+        return True
+
     try:
         outcome = crawl(
             args.url,
@@ -834,47 +1117,93 @@ def main(argv: list[str] | None = None) -> int:
             args.timeout,
             args.delay,
             schema_fields=schema_fields,
+            on_page=_emit_ndjson_page if stream_ndjson else None,
         )
     except Exception as exc:
         log(f"unexpected internal error: {exc!r}")
         outcome = {
             "blocked": False,
             "pages": [],
+            "pages_fetched": 0,
             "errors": [{"url": args.url, "error": f"internal crawler error: {exc}"}],
             "attempts": 0,
             "robots_note": "unknown",
             "structured_data": {},
+            "skipped_counts": {},
+            "partial": False,
+            "partial_reason": None,
+            "hosts": [],
         }
 
+    pages_fetched = outcome.get("pages_fetched", len(outcome["pages"]))
     if outcome["blocked"]:
         status, code = "blocked", EXIT_BLOCKED
-    elif not outcome["pages"]:
+    elif pages_fetched == 0:
         status, code = "failed", EXIT_FAILED
-    elif outcome["errors"]:
+    elif outcome["errors"] or outcome.get("partial"):
         status, code = "partial", EXIT_OK
     else:
         status, code = "success", EXIT_OK
 
-    document = {
-        "crawler": {"name": "site_crawler", "version": VERSION},
-        "start_url": args.url,
-        "host": (parts.hostname or parts.netloc).lower(),
-        "status": status,
-        "robots_txt": outcome["robots_note"],
-        "pages": outcome["pages"],
-        "errors": outcome["errors"],
-        "structured_data": outcome.get("structured_data", {}),
-        "stats": {
-            "pages_fetched": len(outcome["pages"]),
-            "fetch_attempts": outcome["attempts"],
-            "error_count": len(outcome["errors"]),
-            "max_pages": args.max_pages,
-            "max_depth": args.max_depth,
-            "duration_s": round(time.monotonic() - started, 2),
-        },
-    }
-    sys.stdout.write(json.dumps(document, ensure_ascii=False, indent=2) + "\n")
-    sys.stdout.flush()
+    if stream_ndjson:
+        summary_payload = {
+            "crawler": {"name": "site_crawler", "version": VERSION},
+            "start_url": args.url,
+            "host": (parts.hostname or parts.netloc).lower(),
+            "status": status,
+            "robots_txt": outcome["robots_note"],
+            "errors": outcome["errors"],
+            "structured_data": outcome.get("structured_data", {}),
+            "partial": bool(outcome.get("partial") or outcome["errors"]),
+            "partial_reason": outcome.get("partial_reason") or ("some pages failed" if outcome["errors"] else None),
+            "stats": {
+                "pages_fetched": pages_fetched,
+                "fetch_attempts": outcome["attempts"],
+                "error_count": len(outcome["errors"]),
+                "max_pages": args.max_pages,
+                "max_depth": args.max_depth,
+                "duration_s": round(time.monotonic() - started, 2),
+                "emitted_bytes": emitted_bytes[0],
+            },
+            "crawl_summary": {
+                "hosts": outcome.get("hosts", []),
+                "skipped_counts": outcome.get("skipped_counts", {}),
+                "robots_notes": {(parts.hostname or parts.netloc).lower(): outcome["robots_note"]},
+                "errors": outcome["errors"],
+                "partial": bool(outcome.get("partial") or outcome["errors"]),
+                "partial_reason": outcome.get("partial_reason") or ("some pages failed" if outcome["errors"] else None),
+            },
+        }
+        sys.stdout.write(
+            json.dumps(
+                {"schema_version": 1, "type": "summary", "summary": summary_payload},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ) + "\n"
+        )
+        sys.stdout.flush()
+    else:
+        document = {
+            "crawler": {"name": "site_crawler", "version": VERSION},
+            "start_url": args.url,
+            "host": (parts.hostname or parts.netloc).lower(),
+            "status": status,
+            "robots_txt": outcome["robots_note"],
+            "pages": outcome["pages"],
+            "errors": outcome["errors"],
+            "structured_data": outcome.get("structured_data", {}),
+            "stats": {
+                "pages_fetched": pages_fetched,
+                "fetch_attempts": outcome["attempts"],
+                "error_count": len(outcome["errors"]),
+                "max_pages": args.max_pages,
+                "max_depth": args.max_depth,
+                "duration_s": round(time.monotonic() - started, 2),
+            },
+        }
+        sys.stdout.write(json.dumps(document, ensure_ascii=False, indent=2) + "\n")
+        sys.stdout.flush()
+
     log(f"finished with status {status}")
     return code
 
