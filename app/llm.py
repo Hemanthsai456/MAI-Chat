@@ -41,6 +41,7 @@ _QUOTA_STATE: dict[str, Any] = {
     "session_daily": {},    # session_id -> tuple[str, int]
 }
 _CACHE_STORE: OrderedDict[tuple[str, str, str, str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+_PLANNER_CACHE_STORE: OrderedDict[tuple[str, str, str, bool, str, str], tuple[float, PlannerAction]] = OrderedDict()
 
 
 @dataclass(frozen=True)
@@ -140,6 +141,7 @@ def reset_provider_cooldowns() -> None:
         _QUOTA_STATE["session_hourly"].clear()
         _QUOTA_STATE["session_daily"].clear()
         _CACHE_STORE.clear()
+        _PLANNER_CACHE_STORE.clear()
 
 
 def purge_session_llm_state(session_id: str | None) -> None:
@@ -152,6 +154,9 @@ def purge_session_llm_state(session_id: str | None) -> None:
         to_del = [k for k in _CACHE_STORE if k[0] == session_id]
         for k in to_del:
             _CACHE_STORE.pop(k, None)
+        p_del = [pk for pk in _PLANNER_CACHE_STORE if pk[0] == session_id]
+        for pk in p_del:
+            _PLANNER_CACHE_STORE.pop(pk, None)
 
 
 def purge_thread_llm_state(session_id: str | None, thread_id: str | None) -> None:
@@ -162,6 +167,9 @@ def purge_thread_llm_state(session_id: str | None, thread_id: str | None) -> Non
         to_del = [k for k in _CACHE_STORE if k[0] == session_id and k[1] == thread_id]
         for k in to_del:
             _CACHE_STORE.pop(k, None)
+        p_del = [pk for pk in _PLANNER_CACHE_STORE if pk[0] == session_id and pk[1] == thread_id]
+        for pk in p_del:
+            _PLANNER_CACHE_STORE.pop(pk, None)
 
 
 def _utc_day() -> str:
@@ -709,12 +717,21 @@ def _parse_planner_choice(
     msg = choice0.get("message") or {}
     tool_calls = msg.get("tool_calls")
     if isinstance(tool_calls, list) and tool_calls:
+        if len(tool_calls) > 1:
+            raise ValueError("Planner returned multiple tool_calls; expected exactly one")
         fn = tool_calls[0].get("function") if isinstance(tool_calls[0], dict) else None
         if not isinstance(fn, dict):
             raise ValueError("Malformed tool_calls[0].function")
         tool_name = str(fn.get("name") or "")
         raw_args = fn.get("arguments")
-        args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+        if isinstance(raw_args, str):
+            if len(raw_args) > 4096:
+                raise ValueError("Planner tool arguments exceed 4096 bytes")
+            args = json.loads(raw_args)
+        else:
+            args = raw_args
+            if len(json.dumps(args)) > 4096:
+                raise ValueError("Planner tool arguments exceed 4096 bytes")
         return validate_planner_action(
             tool_name,
             args,
@@ -728,7 +745,10 @@ def _parse_planner_choice(
     end = content.rfind("}")
     if start == -1 or end == -1 or end <= start:
         raise ValueError("Planner response contained neither tool_calls nor JSON object")
-    doc = json.loads(content[start : end + 1])
+    raw_json = content[start : end + 1]
+    if len(raw_json) > 4096:
+        raise ValueError("Planner JSON payload exceeds 4096 bytes")
+    doc = json.loads(raw_json)
     if not isinstance(doc, dict):
         raise ValueError("Planner JSON must be an object")
     if "name" in doc and "arguments" in doc:
@@ -748,17 +768,81 @@ def _parse_planner_choice(
     )
 
 
+def _get_cached_planner_action(
+    session_id: str | None,
+    thread_id: str | None,
+    user_message: str,
+    has_crawled_pages: bool,
+    current_host: str | None,
+    model_key: str,
+) -> PlannerAction | None:
+    if not session_id:
+        return None
+    norm_msg = " ".join((user_message or "").lower().split())
+    key = (session_id, thread_id or "", norm_msg, bool(has_crawled_pages), (current_host or "").lower(), model_key)
+    now = time.monotonic()
+    with _STATE_LOCK:
+        entry = _PLANNER_CACHE_STORE.get(key)
+        if entry is None:
+            return None
+        expires_at, action = entry
+        if expires_at <= now:
+            _PLANNER_CACHE_STORE.pop(key, None)
+            return None
+        _PLANNER_CACHE_STORE.move_to_end(key)
+        metrics.inc("llm_cache_hits_total")
+        metrics.inc("llm_planner_outcomes_total", outcome="cache_hit")
+        return copy.deepcopy(action)
+
+
+def _store_cached_planner_action(
+    session_id: str | None,
+    thread_id: str | None,
+    user_message: str,
+    has_crawled_pages: bool,
+    current_host: str | None,
+    model_key: str,
+    action: PlannerAction,
+) -> None:
+    if not session_id:
+        return
+    max_entries = _env_int("LLM_PLANNER_CACHE_MAX_ENTRIES", 200, 10, 5000)
+    ttl_s = _env_float("LLM_PLANNER_CACHE_TTL_S", 300.0, 10.0, 86400.0)
+    norm_msg = " ".join((user_message or "").lower().split())
+    key = (session_id, thread_id or "", norm_msg, bool(has_crawled_pages), (current_host or "").lower(), model_key)
+    with _STATE_LOCK:
+        _PLANNER_CACHE_STORE[key] = (time.monotonic() + ttl_s, copy.deepcopy(action))
+        _PLANNER_CACHE_STORE.move_to_end(key)
+        while len(_PLANNER_CACHE_STORE) > max_entries:
+            _PLANNER_CACHE_STORE.popitem(last=False)
+
+
 def plan_with_llm(
     user_message: str,
     *,
     has_crawled_pages: bool = False,
     current_host: str | None = None,
+    session_id: str | None = None,
+    thread_id: str | None = None,
 ) -> PlannerAction | None:
     """Route a user message via OpenAI-compatible function calling, with strict validation."""
     if not is_llm_enabled():
         return None
     providers = get_provider_configs()
     if not providers:
+        return None
+
+    model_key = ",".join(f"{p.name}:{p.model}" for p in providers)
+    cached = _get_cached_planner_action(
+        session_id, thread_id, user_message, has_crawled_pages, current_host, model_key
+    )
+    if cached is not None:
+        return cached
+
+    allowed, quota_reason = check_and_consume_quota(session_id)
+    if not allowed:
+        metrics.inc("llm_planner_outcomes_total", outcome="quota_blocked")
+        log.info("llm_planner_quota_blocked", extra={"reason": quota_reason})
         return None
 
     timeout_s = _env_float("LLM_PLANNER_TIMEOUT_S", 8.0, 1.0, 30.0)
@@ -782,7 +866,8 @@ def plan_with_llm(
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": _neutralize_for_prompt(user_message)},
     ]
-    est_input_tokens = max(1, sum(len(m["content"]) for m in messages) // 4)
+    # ~1500 chars for tool schemas + prompt + user message
+    est_input_tokens = max(1, (sum(len(m["content"]) for m in messages) + 1500) // 4)
     est_total_tokens = est_input_tokens + max_tokens
 
     started = time.monotonic()
@@ -790,109 +875,144 @@ def plan_with_llm(
         remaining = total_budget_s - (time.monotonic() - started)
         if remaining <= 0.2:
             metrics.inc("llm_fallbacks_total", reason="total_budget")
+            metrics.inc("llm_planner_outcomes_total", outcome="total_budget")
             break
         if _is_in_cooldown(cfg.name):
             metrics.inc("llm_fallbacks_total", reason="cooldown")
+            metrics.inc("llm_planner_outcomes_total", outcome="cooldown")
             continue
         budget_reason = _would_exceed_token_budget(cfg, est_total_tokens)
         if budget_reason is not None:
             metrics.inc("llm_quota_blocks_total", scope=f"{cfg.name}_{budget_reason}")
             metrics.inc("llm_fallbacks_total", reason=budget_reason)
+            metrics.inc("llm_planner_outcomes_total", outcome=budget_reason)
             continue
 
         req_started = time.monotonic()
         url = f"{cfg.api_base}/chat/completions"
-        payload = {
-            "model": cfg.model,
-            "messages": messages,
-            "tools": PLANNER_TOOLS,
-            "tool_choice": "auto",
-            "temperature": 0.0,
-            "max_tokens": max_tokens,
-        }
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {cfg.api_key}",
             "User-Agent": "MAI-Chat/2.2",
         }
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        _record_request_attempt(cfg.name)
-        try:
-            with urllib.request.urlopen(req, timeout=min(timeout_s, remaining)) as resp:
-                resp_headers = resp.headers
-                raw_body = resp.read(max_resp_bytes + 1)
-            if len(raw_body) > max_resp_bytes:
-                _record_failure(cfg.name, immediate_cooldown=False, cooldown_s=cooldown_s)
-                metrics.inc("llm_calls_total", provider=cfg.name, outcome="oversized")
-                metrics.inc("llm_fallbacks_total", reason="oversized_response")
-                continue
 
-            data = json.loads(raw_body.decode("utf-8"))
-            choice0 = data["choices"][0]
-            finish_reason = choice0.get("finish_reason")
-            usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-            reported_total = usage.get("total_tokens")
-            if isinstance(reported_total, int) and reported_total > 0:
-                used_tokens = reported_total
-            else:
-                pt = usage.get("prompt_tokens")
-                ct = usage.get("completion_tokens")
-                used_tokens = (pt + ct) if (isinstance(pt, int) and isinstance(ct, int) and (pt + ct) > 0) else est_total_tokens
-            _record_token_usage(cfg.name, used_tokens)
-
-            if finish_reason == "length":
-                _record_failure(cfg.name, immediate_cooldown=False, cooldown_s=cooldown_s)
-                metrics.inc("llm_calls_total", provider=cfg.name, outcome="truncated")
-                metrics.inc("llm_fallbacks_total", reason="truncated_length")
-                continue
-
-            action = _parse_planner_choice(
-                choice0,
-                user_message=user_message,
-                has_crawled_pages=has_crawled_pages,
-            )
-            _record_success(cfg.name, headers=resp_headers)
-            metrics.inc("llm_calls_total", provider=cfg.name, outcome="ok")
-            log.info(
-                "llm_planner_call",
-                extra={
-                    "provider": cfg.name,
+        for use_json_fallback in (False, True):
+            rem_inner = total_budget_s - (time.monotonic() - started)
+            if rem_inner <= 0.2:
+                break
+            if use_json_fallback:
+                json_sys = (
+                    system_prompt
+                    + '\nReply with a single JSON object only: {"tool": "crawl_site"|"answer_question"|"ask_clarification", "arguments": {...}}.'
+                )
+                payload: dict[str, Any] = {
                     "model": cfg.model,
-                    "outcome": "ok",
-                    "action": action.action,
-                    "latency_ms": round((time.monotonic() - req_started) * 1000, 1),
-                },
+                    "messages": [{"role": "system", "content": json_sys}, messages[1]],
+                    "response_format": {"type": "json_object"},
+                    "temperature": 0.0,
+                    "max_tokens": max_tokens,
+                }
+            else:
+                payload = {
+                    "model": cfg.model,
+                    "messages": messages,
+                    "tools": PLANNER_TOOLS,
+                    "tool_choice": "auto",
+                    "temperature": 0.0,
+                    "max_tokens": max_tokens,
+                }
+
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers=headers,
+                method="POST",
             )
-            return action
-        except urllib.error.HTTPError as exc:
-            is_429 = exc.code == 429
-            _record_failure(cfg.name, immediate_cooldown=is_429, cooldown_s=cooldown_s, headers=exc.headers)
-            metrics.inc("llm_calls_total", provider=cfg.name, outcome=f"http_{exc.code}")
-            metrics.inc("llm_fallbacks_total", reason=f"http_{exc.code}")
-            continue
-        except ValueError as exc:
-            metrics.inc("llm_calls_total", provider=cfg.name, outcome="invalid_plan")
-            metrics.inc("llm_fallbacks_total", reason="planner_validation_error")
-            log.warning(
-                "llm_planner_rejected: %s",
-                redact_secrets(str(exc)),
-                extra={"provider": cfg.name, "model": cfg.model},
-            )
-            continue
-        except Exception as exc:
-            _record_failure(cfg.name, immediate_cooldown=False, cooldown_s=cooldown_s)
-            metrics.inc("llm_calls_total", provider=cfg.name, outcome="error")
-            metrics.inc("llm_fallbacks_total", reason="error")
-            log.warning(
-                "llm_planner_error: %s",
-                redact_secrets(str(exc)),
-                extra={"provider": cfg.name, "model": cfg.model},
-            )
-            continue
+            _record_request_attempt(cfg.name)
+            try:
+                with urllib.request.urlopen(req, timeout=min(timeout_s, rem_inner)) as resp:
+                    resp_headers = resp.headers
+                    raw_body = resp.read(max_resp_bytes + 1)
+                if len(raw_body) > max_resp_bytes:
+                    _record_failure(cfg.name, immediate_cooldown=False, cooldown_s=cooldown_s)
+                    metrics.inc("llm_calls_total", provider=cfg.name, outcome="oversized")
+                    metrics.inc("llm_fallbacks_total", reason="oversized_response")
+                    metrics.inc("llm_planner_outcomes_total", outcome="oversized")
+                    break
+
+                data = json.loads(raw_body.decode("utf-8"))
+                choice0 = data["choices"][0]
+                finish_reason = choice0.get("finish_reason")
+                usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+                reported_total = usage.get("total_tokens")
+                if isinstance(reported_total, int) and reported_total > 0:
+                    used_tokens = reported_total
+                else:
+                    pt = usage.get("prompt_tokens")
+                    ct = usage.get("completion_tokens")
+                    used_tokens = (pt + ct) if (isinstance(pt, int) and isinstance(ct, int) and (pt + ct) > 0) else est_total_tokens
+                _record_token_usage(cfg.name, used_tokens)
+
+                if finish_reason == "length":
+                    _record_failure(cfg.name, immediate_cooldown=False, cooldown_s=cooldown_s)
+                    metrics.inc("llm_calls_total", provider=cfg.name, outcome="truncated")
+                    metrics.inc("llm_fallbacks_total", reason="truncated_length")
+                    metrics.inc("llm_planner_outcomes_total", outcome="truncated_length")
+                    break
+
+                action = _parse_planner_choice(
+                    choice0,
+                    user_message=user_message,
+                    has_crawled_pages=has_crawled_pages,
+                )
+                _record_success(cfg.name, headers=resp_headers)
+                metrics.inc("llm_calls_total", provider=cfg.name, outcome="ok")
+                metrics.inc("llm_planner_outcomes_total", outcome="ok")
+                _store_cached_planner_action(
+                    session_id, thread_id, user_message, has_crawled_pages, current_host, model_key, action
+                )
+                log.info(
+                    "llm_planner_call",
+                    extra={
+                        "provider": cfg.name,
+                        "model": cfg.model,
+                        "outcome": "ok",
+                        "action": action.action,
+                        "latency_ms": round((time.monotonic() - req_started) * 1000, 1),
+                    },
+                )
+                return action
+            except urllib.error.HTTPError as exc:
+                # Groq qwen/qwen3.8-27b occasionally returns 400 tool_use_failed on tools; retry once in JSON mode
+                if exc.code == 400 and not use_json_fallback:
+                    metrics.inc("llm_calls_total", provider=cfg.name, outcome="http_400")
+                    continue
+                is_429 = exc.code == 429
+                _record_failure(cfg.name, immediate_cooldown=is_429, cooldown_s=cooldown_s, headers=exc.headers)
+                metrics.inc("llm_calls_total", provider=cfg.name, outcome=f"http_{exc.code}")
+                metrics.inc("llm_fallbacks_total", reason=f"http_{exc.code}")
+                metrics.inc("llm_planner_outcomes_total", outcome=f"http_{exc.code}")
+                break
+            except ValueError as exc:
+                metrics.inc("llm_calls_total", provider=cfg.name, outcome="invalid_plan")
+                metrics.inc("llm_fallbacks_total", reason="planner_validation_error")
+                metrics.inc("llm_planner_outcomes_total", outcome="invalid_plan")
+                log.warning(
+                    "llm_planner_rejected: %s",
+                    redact_secrets(str(exc)),
+                    extra={"provider": cfg.name, "model": cfg.model},
+                )
+                break
+            except Exception as exc:
+                _record_failure(cfg.name, immediate_cooldown=False, cooldown_s=cooldown_s)
+                metrics.inc("llm_calls_total", provider=cfg.name, outcome="error")
+                metrics.inc("llm_fallbacks_total", reason="error")
+                metrics.inc("llm_planner_outcomes_total", outcome="error")
+                log.warning(
+                    "llm_planner_error: %s",
+                    redact_secrets(str(exc)),
+                    extra={"provider": cfg.name, "model": cfg.model},
+                )
+                break
 
     return None

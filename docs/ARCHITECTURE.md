@@ -146,6 +146,12 @@ MAI-Chat solves these issues through a strictly bounded, isolated, and internall
   - Execution stages that are not required (`input_validated`, `cli_selected`, `process_started`, `execution_running`, `output_captured`) are explicitly recorded as `"skipped"` ("Not needed: answered from stored crawl").
   - The UI and API responses provide honest attribution: "Answered from stored crawl of {host}. No new crawl."
 
+### 2.8 Rules-First & Function-Calling Planner (`app/planner.py`, `app/intent.py`, `app/llm.py`)
+- **Rules-First Routing:** `plan_with_rules()` handles clear URL crawls, bare domains, page/external-scope flags, follow-ups with crawled memory, empty/oversized prompts, and adversarial patterns deterministically with zero external calls.
+- **Function-Calling Fallback (`plan_with_llm`):** Only when `plan_with_rules()` returns `confident=False` (and `LLM_ENABLED=1`), `app/llm.py` calls the shared provider chain (`qwen/qwen3.8-27b` on Groq -> `gemini-2.5-flash` on Gemini -> legacy `LLM_API_KEY` if configured) with `tools=PLANNER_TOOLS` and `tool_choice="auto"` (retrying once in JSON mode on HTTP 400).
+- **Shared Quotas, Pacing & Cache:** Planner calls share the per-session (`10/hr`, `25/day`) and global (`200/day`) call budgets, per-provider RPM/TPM/TPD pacing, and a per-session/thread bounded LRU+TTL planner cache (`200` entries, `300s` TTL) purged on `DELETE /api/session`, thread deletion, and session expiry. Cache hits consume zero quota.
+- **Metrics & Attribution:** API responses include `planner: "rules" | "llm"`; Prometheus exports `planner_decisions_total{source,action}` and `llm_planner_outcomes_total{outcome}` without logging or exposing prompt text or API keys.
+
 ---
 
 ## 3. Tool-Extension Architecture

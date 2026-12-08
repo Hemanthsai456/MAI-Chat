@@ -20,6 +20,8 @@ class MetricsRegistry:
             "llm_cache_hits_total": ("counter", "Total answer cache hits."),
             "llm_quota_blocks_total": ("counter", "Total LLM calls blocked by session or global quota by scope."),
             "llm_tokens_total": ("counter", "Total LLM tokens consumed by provider."),
+            "planner_decisions_total": ("counter", "Total planner decisions by source and action."),
+            "llm_planner_outcomes_total": ("counter", "Total LLM planner call outcomes."),
         }
 
     def inc(self, name: str, amount: int = 1, **labels: str) -> None:

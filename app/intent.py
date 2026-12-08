@@ -10,17 +10,14 @@ Supports:
 """
 from __future__ import annotations
 
-import json
 import logging
-import os
 import re
-import urllib.error
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
-from .llm import is_llm_enabled, plan_with_llm
+from .llm import plan_with_llm
+from .metrics import metrics
 from .planner import PlannerAction, plan_with_rules
 from .validation import ValidationError, normalise_url
 
@@ -83,6 +80,7 @@ class TaskPlan:
             "confirmation_needed": self.confirmation_needed,
             "execution_steps": list(self.execution_steps),
             "source": self.source,
+            "planner": self.source,
             "follow_external": self.follow_external,
             "explicit_max_pages": self.explicit_max_pages,
         }
@@ -215,70 +213,6 @@ def _parse_with_rules(prompt: str) -> Intent:
     return Intent(task_type=TASK_CRAWL, url=url, max_pages=max_pages, notes=tuple(notes), plan=plan)
 
 
-def _call_optional_llm(prompt: str) -> dict[str, Any] | None:
-    """Optional LLM integration for structured plan generation.
-
-    Configured via:
-        LLM_API_KEY: Authentication key
-        LLM_API_BASE: Base URL (default: https://api.openai.com/v1)
-        LLM_MODEL: Model identifier (default: gpt-3.5-turbo or gemini-1.5-flash)
-    Never exposes keys. Gracefully returns None on any failure so deterministic rules take over.
-    """
-    if not is_llm_enabled():
-        return None
-    api_key = os.environ.get("LLM_API_KEY")
-    if not api_key:
-        return None
-
-    api_base = os.environ.get("LLM_API_BASE", "https://api.openai.com/v1").rstrip("/")
-    model = os.environ.get("LLM_MODEL", "gpt-3.5-turbo")
-
-    system_prompt = (
-        "You are an AI task planner for an approved CLI execution engine. "
-        "Convert the user's natural language request into a structured JSON execution plan. "
-        "Allowed task_type is ONLY 'website_crawl'. You must NEVER output executable commands or shell code. "
-        "Output ONLY a valid JSON object with keys: "
-        "'task_type' (string 'website_crawl'), 'target_url' (string), 'max_pages' (integer 1-10), "
-        "'max_depth' (integer 0-3), 'extraction_fields' (array of strings, or empty), "
-        "'requested_operation' (string), 'notes' (array of strings)."
-    )
-
-    url = f"{api_base}/chat/completions"
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {api_key}",
-    }
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": prompt},
-        ],
-        "temperature": 0.0,
-        "max_tokens": 500,
-    }
-
-    try:
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            content = data["choices"][0]["message"]["content"]
-            # Extract JSON object from LLM response
-            start_idx = content.find("{")
-            end_idx = content.rfind("}")
-            if start_idx != -1 and end_idx != -1:
-                return json.loads(content[start_idx : end_idx + 1])
-    except Exception as exc:
-        log.warning("Optional LLM planner skipped/failed (%s); falling back to deterministic rules", exc)
-        return None
-    return None
-
-
 def _intent_from_planner_action(prompt: str, action: PlannerAction) -> Intent:
     """Convert a validated PlannerAction(action='crawl_site') into Intent + TaskPlan."""
     assert action.url is not None
@@ -330,75 +264,33 @@ def _intent_from_planner_action(prompt: str, action: PlannerAction) -> Intent:
     return Intent(task_type=TASK_CRAWL, url=action.url, max_pages=max_pages, notes=tuple(notes), plan=plan)
 
 
-def parse_intent(prompt: object) -> Intent:
+def parse_intent(prompt: object, *, session_id: str | None = None) -> Intent:
     """Parse user prompt into an Intent and structured TaskPlan.
 
-    Attempts optional LLM planner if configured and valid;
-    always falls back safely and deterministically to the rule-based engine.
+    Uses the rules-first planner, falling back to the shared function-calling
+    LLM planner in app/llm.py only when rules are not confident.
     """
     if not isinstance(prompt, str) or not prompt.strip():
         raise IntentError("Please type a task first, for example: Crawl https://example.com and summarise it.")
 
     text = prompt.strip()
 
-    # If LLM is configured, attempt structured planning
-    llm_doc = None
-    if os.environ.get("LLM_API_KEY"):
-        llm_doc = _call_optional_llm(text)
-
-    if llm_doc and isinstance(llm_doc, dict):
-        try:
-            task_type = llm_doc.get("task_type")
-            if task_type != TASK_CRAWL:
-                raise ValueError("Unsupported task_type from LLM plan")
-
-            raw_url = llm_doc.get("target_url") or extract_url(text)
-            if not raw_url:
-                raise ValueError("No target URL in LLM plan")
-            url = normalise_url(raw_url)
-
-            max_pages = min(max(int(llm_doc.get("max_pages", DEFAULT_PAGES)), 1), MAX_PAGES)
-            max_depth = min(max(int(llm_doc.get("max_depth", 2)), 0), MAX_DEPTH)
-            fields = [str(f) for f in llm_doc.get("extraction_fields", []) if isinstance(f, str)]
-            notes = [str(n) for n in llm_doc.get("notes", []) if isinstance(n, str)]
-            notes.append("Structured plan generated via LLM planner and verified by backend.")
-
-            plan = TaskPlan(
-                task_type=TASK_CRAWL,
-                target_url=url,
-                requested_operation=str(llm_doc.get("requested_operation", "crawl_and_extract")),
-                expected_output_format="json",
-                max_pages=max_pages,
-                max_depth=max_depth,
-                extraction_fields=tuple(fields),
-                confirmation_needed=False,
-                execution_steps=(
-                    "Validate target URL against SSRF policy",
-                    f"Select approved tool 'site-crawler' (limit: {max_pages} pages, depth: {max_depth})",
-                    "Launch isolated CLI subprocess and stream captured output",
-                    "Validate JSON document structure and extract requested schema fields",
-                    "Synthesize verified summary and format execution report",
-                ),
-                source="llm",
-            )
-            return Intent(task_type=TASK_CRAWL, url=url, max_pages=max_pages, notes=tuple(notes), plan=plan)
-        except Exception as exc:
-            log.warning("LLM plan rejected during validation (%s); falling back to rule parser", exc)
-
-    # Deterministic rule-based parsing (via planner) with optional function-calling fallback
     rule_action = plan_with_rules(text, has_crawled_pages=False)
     if rule_action.confident:
-        if rule_action.action == "crawl_site":
-            return _intent_from_planner_action(text, rule_action)
-        if rule_action.action == "ask_clarification":
-            raise IntentError(rule_action.message or "Please provide a valid public website URL.")
+        action = rule_action
+    else:
+        llm_action = plan_with_llm(text, has_crawled_pages=False, session_id=session_id)
+        action = llm_action if llm_action is not None else rule_action
 
-    llm_action = plan_with_llm(text, has_crawled_pages=False)
-    if llm_action is not None:
-        if llm_action.action == "crawl_site":
-            return _intent_from_planner_action(text, llm_action)
-        if llm_action.action == "ask_clarification":
-            raise IntentError(llm_action.message or "Please provide a valid public website URL.")
+    metrics.inc("planner_decisions_total", source=action.source, action=action.action)
+    if action.action == "crawl_site":
+        return _intent_from_planner_action(text, action)
+    if action.action == "ask_clarification":
+        if action.source == "rules" and extract_url(text) is None:
+            raise IntentError(
+                "I couldn't find a website address in that request. Include a full address such as https://example.com."
+            )
+        raise IntentError(action.message or "Please provide a valid public website URL.")
 
     return _parse_with_rules(text)
 
@@ -418,6 +310,7 @@ class RouteDecision:
     intent: Intent | None = None
     question: str | None = None
     message: str | None = None
+    planner: str = "rules"  # 'rules' | 'llm'
 
 
 def parse_followup(prompt: str) -> FollowupIntent:
@@ -430,7 +323,13 @@ def parse_followup(prompt: str) -> FollowupIntent:
     return FollowupIntent(question=text)
 
 
-def route_thread_message(prompt: str, thread_context: dict[str, Any] | None) -> RouteDecision:
+def route_thread_message(
+    prompt: str,
+    thread_context: dict[str, Any] | None,
+    *,
+    session_id: str | None = None,
+    thread_id: str | None = None,
+) -> RouteDecision:
     """Route a thread message to crawl, followup, or needs_url.
 
     Rules:
@@ -456,14 +355,30 @@ def route_thread_message(prompt: str, thread_context: dict[str, Any] | None) -> 
     if rule_action.confident:
         action = rule_action
     else:
-        llm_action = plan_with_llm(text, has_crawled_pages=has_crawl_doc, current_host=current_host)
+        llm_action = plan_with_llm(
+            text,
+            has_crawled_pages=has_crawl_doc,
+            current_host=current_host,
+            session_id=session_id,
+            thread_id=thread_id,
+        )
         action = llm_action if llm_action is not None else rule_action
 
+    metrics.inc("planner_decisions_total", source=action.source, action=action.action)
+
     if action.action == "crawl_site":
-        return RouteDecision(action="crawl", intent=_intent_from_planner_action(text, action))
+        return RouteDecision(
+            action="crawl",
+            intent=_intent_from_planner_action(text, action),
+            planner=action.source,
+        )
 
     if action.action == "answer_question":
-        return RouteDecision(action="followup", question=action.question or text)
+        return RouteDecision(
+            action="followup",
+            question=action.question or text,
+            planner=action.source,
+        )
 
     # If the user attempted to provide a URL or non-http scheme that failed validation, raise IntentError (400)
     if extract_url(text) is not None or re.search(r"\b(?:file|javascript|data|ftp|gopher)://|\bjavascript:", text, re.IGNORECASE):
@@ -472,4 +387,5 @@ def route_thread_message(prompt: str, thread_context: dict[str, Any] | None) -> 
     return RouteDecision(
         action="needs_url",
         message=action.message or "Give me a website to work on first, e.g. Crawl https://example.com.",
+        planner=action.source,
     )

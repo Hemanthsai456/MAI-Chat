@@ -116,6 +116,9 @@ def _probe_provider(name: str, base: str, key: str, model: str) -> None:
         msg = tdata["choices"][0]["message"]
         has_tc = bool(msg.get("tool_calls"))
         print(f"[{name}] tool_calling_supported={has_tc}")
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read(300).decode("utf-8", errors="replace").replace(key, "***")
+        print(f"[{name}] tool_calling_supported=False (HTTP {exc.code}: {err_body})")
     except Exception as exc:
         print(f"[{name}] tool_calling_supported=False ({type(exc).__name__})")
 

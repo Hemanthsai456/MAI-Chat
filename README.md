@@ -234,22 +234,27 @@ Detailed threat models and defense-in-depth controls are documented in [docs/SEC
 | `MAI_DB_PATH` | `data/mai_chat.db` | Location of persistent SQLite database. |
 | `MAI_MAX_WORKERS` | `2` | Worker pool concurrency limit (sized for 512 MB RAM budget). |
 | `MAI_QUEUE_CAPACITY` | `50` | Maximum queued tasks before returning HTTP 429. |
-| `LLM_API_KEY` | *unset* | Optional legacy API key for OpenAI-compatible planner/fallback. |
+| `LLM_API_KEY` | *unset* | Optional legacy API key; routed through the shared `app/llm.py` client (quotas, pacing, cooldowns, cache). |
 | `LLM_API_BASE` | `https://api.openai.com/v1` | Optional legacy API base URL. |
 | `LLM_MODEL` | `gpt-3.5-turbo` | Optional legacy model name. |
 | `LLM_ENABLED` | `1` | Set to `0` to disable **all** external LLM calls (planner, legacy, and Phase 5A). |
-| `LLM_PROVIDERS` | `groq,gemini` | Ordered provider chain for grounded follow-up answers. |
-| `GROQ_API_KEY` / `GROQ_API` | *unset* | Groq API key (`gsk_*`). Free-tier limits: ~30 RPM, 1,000 RPD, 8,000 TPM, 200,000 TPD. |
-| `GROQ_MODEL` | `llama-3.1-8b-instant` | Groq model identifier. |
+| `LLM_PROVIDERS` | `groq,gemini` | Ordered provider chain for grounded follow-up answers and planner fallback. |
+| `GROQ_API_KEY` / `GROQ_API` | *unset* | Groq API key (`gsk_*`). `qwen/qwen3.8-27b` limits: 30 RPM, 1,000 RPD, 8,000 TPM, 200,000 TPD. |
+| `GROQ_MODEL` | `qwen/qwen3.8-27b` | Groq model identifier. |
+| `GROQ_RPM_LIMIT` | `30` | Groq requests-per-minute pacing limit (80% threshold). |
 | `GROQ_TPM_LIMIT` / `GROQ_TPD_LIMIT` | `8000` / `200000` | Estimated Groq token-per-minute / token-per-day limits (80% pacing threshold). |
-| `GEMINI_API_KEY` / `GEMINI_API` | *unset* | Google Gemini API key (`AIza*`). Free-tier limits: ~10 RPM, 250,000 TPM, ~250 RPD. |
+| `GEMINI_API_KEY` / `GEMINI_API` | *unset* | Google Gemini API key (`AIza*`). `gemini-2.5-flash` limits: 10 RPM, 250,000 TPM, 250–500 RPD; `gemini-3.5-flash-lite` limits: 15 RPM, 250,000 TPM, 1,000 RPD. |
 | `GEMINI_MODEL` | `gemini-2.5-flash` | Gemini OpenAI-compatible model identifier. |
-| `GEMINI_TPM_LIMIT` / `GEMINI_TPD_LIMIT` | `250000` / `1000000` | Estimated Gemini token-per-minute / token-per-day limits (80% pacing threshold). |
+| `GEMINI_RPM_LIMIT` | `10` | Gemini requests-per-minute pacing limit (set `15` in Render for `gemini-3.5-flash-lite`). |
+| `GEMINI_TPM_LIMIT` / `GEMINI_TPD_LIMIT` | `250000` / `1000000` | Estimated Gemini token-per-minute / token-per-day limits (for `gemini-3.5-flash-lite` in Render, set `GEMINI_MODEL=gemini-3.5-flash-lite`, `GEMINI_RPM_LIMIT=15`, `GEMINI_TPM_LIMIT=250000`, `GEMINI_TPD_LIMIT=1000000`). |
 | `LLM_PROMPT_CHAR_BUDGET` | `8000` | Max retrieved chunk characters per LLM prompt (~2,000 tokens). |
-| `LLM_MAX_TOKENS` | `700` | Max completion tokens per LLM call. |
-| `LLM_GLOBAL_DAILY_BUDGET` | `200` | Best-effort global daily LLM call budget; degrades to `extractive` when hit. |
-| `LLM_SESSION_HOURLY_LIMIT` | `10` | Per-session hourly LLM call limit; degrades to `extractive` when hit. |
-| `LLM_SESSION_DAILY_LIMIT` | `25` | Per-session daily LLM call limit; degrades to `extractive` when hit. |
+| `LLM_MAX_TOKENS` | `700` | Max completion tokens per grounded answer LLM call. |
+| `LLM_PLANNER_MAX_TOKENS` | `300` | Max completion tokens per function-calling planner LLM call. |
+| `LLM_PLANNER_TIMEOUT_S` / `LLM_PLANNER_TOTAL_BUDGET_S` | `8.0` / `12.0` | Per-provider and total timeout budgets (seconds) for planner LLM calls. |
+| `LLM_PLANNER_CACHE_MAX_ENTRIES` / `LLM_PLANNER_CACHE_TTL_S` | `200` / `300` | In-memory per-session planner cache size and TTL (seconds). |
+| `LLM_GLOBAL_DAILY_BUDGET` | `200` | Best-effort global daily LLM call budget; degrades to `extractive` / `rules` when hit. |
+| `LLM_SESSION_HOURLY_LIMIT` | `10` | Per-session hourly LLM call limit; degrades to `extractive` / `rules` when hit. |
+| `LLM_SESSION_DAILY_LIMIT` | `25` | Per-session daily LLM call limit; degrades to `extractive` / `rules` when hit. |
 | `LLM_CACHE_MAX_ENTRIES` / `LLM_CACHE_TTL_S` | `200` / `3600` | In-memory per-session/thread answer cache size and TTL (seconds). |
 | `BUILDSPRINT_ALLOW_PRIVATE_TARGETS` | *unset* | **Offline testing only.** Allows crawling `127.0.0.1` fixture servers. |
 | `SESSION_SECRET` | *ephemeral* | HMAC-SHA256 secret for signing `mai_session` cookies. |

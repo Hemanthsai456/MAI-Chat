@@ -113,3 +113,15 @@ MAI-Chat's Sandbox v1 (`app/runner.py`, `app/sandbox_launcher.py`, `Dockerfile`)
 Honest architectural disclosure of security boundaries:
 - **Subprocess Isolation vs. OS Sandboxing:** MAI-Chat enforces strict subprocess isolation (`shell=False`, argument list passing, restricted environment allowlist, working directory isolation in temporary folders). It does **not** claim to provide an OS-level hypervisor or container sandbox (e.g. Docker, gVisor, seccomp-bpf, Windows AppContainer).
 - **Single-Process SQLite Concurrency:** SQLite in WAL mode safely supports concurrent readers and serialized writers within the same process. It is not an enterprise distributed database.
+
+---
+
+## 10. Rules-First & Function-Calling Planner Boundaries (Phase 5B)
+
+- **Three-Tool Allowlist (`app/planner.py`):** The planner can emit only `crawl_site(url, max_pages?, follow_external?)`, `answer_question(question)`, or `ask_clarification(message)`. It cannot invoke shell commands, filesystem operations, network tools, or email/export actions.
+- **Strict Validation (`validate_planner_action`):**
+  - Rejects unknown tools, multiple `tool_calls`, oversized payloads (`> 4096` bytes), wrong argument types (including `bool` for `max_pages`), or extra fields (`additionalProperties: False`).
+  - `crawl_site.url` must appear verbatim in the user message, pass `normalise_url()`, and not target localhost, private IPs, or link-local/metadata addresses (e.g. `169.254.169.254`). `max_pages` is clamped to `1..25`.
+  - `answer_question` is rejected unless `has_crawled_pages=True` and `question` matches the trimmed user message.
+- **Privacy Disclosure:** Confident rule matches never leave the server. Only non-confident/ambiguous user messages (with `LLM_ENABLED=1` and a configured provider) may be sent to the configured LLM provider (`qwen/qwen3.8-27b` primary on Groq, `gemini-2.5-flash` fallback on Gemini). Setting `LLM_ENABLED=0` disables all outbound planner and answer calls.
+- **Honest Limits:** Reasoning models (`qwen/qwen3.8-27b`) may emit `<think>...</think>` blocks (stripped in post-processing), hit `finish_reason="length"`, or occasionally fail Groq's server-side tool validator (`400 tool_use_failed`, retried once in JSON mode before falling back to Gemini or rules). Rules fallback guarantees a deterministic, safe decision whenever an LLM output is rejected or unavailable.

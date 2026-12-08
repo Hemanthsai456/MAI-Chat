@@ -13,6 +13,7 @@ Covers:
 from __future__ import annotations
 
 import csv
+import http.server
 import io
 import json
 import os
@@ -29,6 +30,7 @@ sys.path.insert(0, str(PROJECT_DIR))
 
 from app.database import Database, TaskRecord
 from app.intent import parse_intent
+from app.llm import reset_provider_cooldowns
 from app.registry import ApprovedTool, get_tool, list_tools, register_tool
 from app.runner import run_approved_tool
 from app.server import create_server
@@ -228,34 +230,134 @@ class SecurityAndAntiSSRFTests(unittest.TestCase):
 
 class LLMPlannerTests(unittest.TestCase):
     def test_llm_plan_parsing_and_validation(self):
-        mock_llm_json = {
-            "task_type": "website_crawl",
-            "target_url": "https://example.com",
-            "max_pages": 4,
-            "max_depth": 1,
-            "extraction_fields": ["company_name", "services"],
-            "requested_operation": "extract_company_info",
-            "notes": ["Extracted 2 target fields"],
+        reset_provider_cooldowns()
+        payload = {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "tool_calls": [
+                            {
+                                "id": "tc1",
+                                "type": "function",
+                                "function": {
+                                    "name": "crawl_site",
+                                    "arguments": json.dumps({"url": "https://example.com", "max_pages": 4}),
+                                },
+                            }
+                        ]
+                    },
+                }
+            ],
+            "usage": {"total_tokens": 50},
         }
-        with mock.patch("app.intent.os.environ.get", side_effect=lambda k, d=None: "dummy-key" if k == "LLM_API_KEY" else d):
-            with mock.patch("app.intent._call_optional_llm", return_value=mock_llm_json):
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A003
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length") or "0")
+                _ = self.rfile.read(n)
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            h, p = srv.server_address
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "LLM_ENABLED": "1",
+                    "LLM_PROVIDERS": "",
+                    "GROQ_API": "",
+                    "GROQ_API_KEY": "",
+                    "GEMINI_API": "",
+                    "GEMINI_API_KEY": "",
+                    "LLM_API_KEY": "sk-legacy-test-1234",
+                    "LLM_API_BASE": f"http://{h}:{p}",
+                    "NO_PROXY": "127.0.0.1,localhost",
+                },
+                clear=False,
+            ):
                 intent = parse_intent("Find company info for example.com")
                 self.assertEqual(intent.url, "https://example.com/")
                 self.assertEqual(intent.max_pages, 4)
                 self.assertIsNotNone(intent.plan)
+                assert intent.plan is not None
                 self.assertEqual(intent.plan.source, "llm")
-                self.assertIn("company_name", intent.plan.extraction_fields)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
     def test_llm_plan_rejection_falls_back_to_rules(self):
-        bad_llm_json = {
-            "task_type": "run_arbitrary_shell_command",
-            "target_url": "https://example.com",
+        reset_provider_cooldowns()
+        bad_payload = {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "tool_calls": [
+                            {
+                                "id": "tc1",
+                                "type": "function",
+                                "function": {
+                                    "name": "run_arbitrary_shell_command",
+                                    "arguments": json.dumps({"url": "https://example.com"}),
+                                },
+                            }
+                        ]
+                    },
+                }
+            ],
+            "usage": {"total_tokens": 30},
         }
-        with mock.patch("app.intent.os.environ.get", side_effect=lambda k, d=None: "dummy-key" if k == "LLM_API_KEY" else d):
-            with mock.patch("app.intent._call_optional_llm", return_value=bad_llm_json):
-                intent = parse_intent("Crawl https://example.com")
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A003
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length") or "0")
+                _ = self.rfile.read(n)
+                raw = json.dumps(bad_payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            h, p = srv.server_address
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "LLM_ENABLED": "1",
+                    "LLM_PROVIDERS": "",
+                    "GROQ_API": "",
+                    "GROQ_API_KEY": "",
+                    "GEMINI_API": "",
+                    "GEMINI_API_KEY": "",
+                    "LLM_API_KEY": "sk-legacy-test-1234",
+                    "LLM_API_BASE": f"http://{h}:{p}",
+                    "NO_PROXY": "127.0.0.1,localhost",
+                },
+                clear=False,
+            ):
+                intent = parse_intent("Maybe look at https://example.com")
                 self.assertEqual(intent.task_type, "website_crawl")
+                assert intent.plan is not None
                 self.assertEqual(intent.plan.source, "rules")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 class ExportAndDetailsApiTests(unittest.TestCase):

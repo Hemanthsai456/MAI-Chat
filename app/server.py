@@ -770,7 +770,7 @@ def create_app(manager: TaskManager) -> FastAPI:
                 status_code=400,
             )
         try:
-            intent = parse_intent(prompt)
+            intent = parse_intent(prompt, session_id=session_id)
         except IntentError as exc:
             return UTF8JSONResponse({"error": str(exc)}, status_code=400)
         except Exception:
@@ -795,6 +795,7 @@ def create_app(manager: TaskManager) -> FastAPI:
                 "status": task.status,
                 "interpretation": intent.describe(),
                 "plan": plan_dict,
+                "planner": intent.plan.source if intent.plan else "rules",
                 "notes": list(intent.notes),
             },
             status_code=202,
@@ -887,7 +888,12 @@ def create_app(manager: TaskManager) -> FastAPI:
                     )
 
         try:
-            decision = route_thread_message(prompt.strip(), thread["context"])
+            decision = route_thread_message(
+                prompt.strip(),
+                thread["context"],
+                session_id=session_id,
+                thread_id=thread_id,
+            )
         except IntentError as exc:
             return UTF8JSONResponse({"error": str(exc)}, status_code=400)
         except Exception:
@@ -917,6 +923,7 @@ def create_app(manager: TaskManager) -> FastAPI:
                     "thread_id": thread_id,
                     "route": "needs_url",
                     "decision": "needs_url",
+                    "planner": decision.planner,
                     "message": msg_text,
                     "reply": msg_text,
                     "assistant_message": {
@@ -950,6 +957,7 @@ def create_app(manager: TaskManager) -> FastAPI:
                     "thread_id": thread_id,
                     "route": "followup",
                     "decision": "followup",
+                    "planner": decision.planner,
                     "task_type": "thread_followup",
                     "status": task.status,
                     "interpretation": task.intent.describe(),
@@ -979,6 +987,7 @@ def create_app(manager: TaskManager) -> FastAPI:
                     "thread_id": thread_id,
                     "route": "crawl",
                     "decision": "crawl",
+                    "planner": decision.planner,
                     "task_type": "website_crawl",
                     "status": task.status,
                     "interpretation": decision.intent.describe(),
