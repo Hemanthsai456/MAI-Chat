@@ -163,7 +163,7 @@ def _extract_clean_sentences(text: str, heading_texts: set[str] | None = None) -
             continue
         for raw_sent in re.split(r"(?<=[.!?])\s+", no_url_block):
             sent = " ".join(raw_sent.split()).strip()
-            if len(sent) < 30 or len(sent) > 360:
+            if len(sent) < 25 or len(sent) > 360:
                 continue
             if sent.endswith("?") or sent.endswith("..."):
                 continue
