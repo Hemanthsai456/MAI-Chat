@@ -13,6 +13,7 @@ import json
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -40,7 +41,6 @@ from app.tasks import (
     QueueFullError,
     Task,
     TaskManager,
-    ThreadBusyError,
 )
 
 
@@ -393,25 +393,71 @@ class ThreadTaskExecutionTests(unittest.TestCase):
         self.assertEqual(finished.status, "failed")
         self.assertIn("No crawl memory", finished.result["banner"]["text"])
 
-    def test_second_request_while_busy_is_rejected_with_409(self) -> None:
-        t_id = uuid.uuid4().hex
-        self.db.create_thread(t_id, "Busy Check")
-        self.db.update_thread_context(t_id, {
-            "target_url": "https://example.com/",
-            "host": "example.com",
-            "crawl_doc": SAMPLE_CRAWL_DOC,
-            "history": [],
-        })
+    def test_second_request_while_busy_is_queued_and_runs_sequentially_and_isolates_sessions(self) -> None:
+        self.db.ensure_session("sess_a")
+        self.db.ensure_session("sess_b")
+        t_a = uuid.uuid4().hex
+        t_b = uuid.uuid4().hex
+        self.db.create_thread(t_a, "Busy Check A", session_id="sess_a")
+        self.db.create_thread(t_b, "Busy Check B", session_id="sess_b")
+        for tid in (t_a, t_b):
+            self.db.update_thread_context(tid, {
+                "target_url": "https://example.com/",
+                "host": "example.com",
+                "crawl_doc": SAMPLE_CRAWL_DOC,
+                "history": [],
+            })
 
-        # Submit task and simulate running state
-        task1 = self.manager.submit_followup(t_id, "First Q", "First Q")
-        with self.manager._lock:
-            task1.status = "running"
-            self.manager._tasks[task1.id] = task1
+        entered_1 = threading.Event()
+        release_1 = threading.Event()
+        executed_order: list[tuple[str | None, str]] = []
+        orig_execute = self.manager._execute
 
-        # Second submission to same thread must be rejected with ThreadBusyError (QueueFullError)
-        with self.assertRaises((ThreadBusyError, QueueFullError)):
-            self.manager.submit_followup(t_id, "Second Q", "Second Q")
+        def controlled_execute(task: Task) -> None:
+            executed_order.append((task.session_id, task.prompt))
+            if task.prompt == "First Q":
+                entered_1.set()
+                release_1.wait(timeout=5.0)
+            orig_execute(task)
+
+        with mock.patch.object(self.manager, "_execute", side_effect=controlled_execute):
+            task1 = self.manager.submit_followup(t_a, "First Q", "First Q", session_id="sess_a")
+            self.assertTrue(entered_1.wait(timeout=2.0))
+
+            # Queue 2 more messages on sess_a's thread while First Q is still running
+            task2 = self.manager.submit_followup(t_a, "Second Q", "Second Q", session_id="sess_a")
+            task3 = self.manager.submit_followup(t_a, "Third Q", "Third Q", session_id="sess_a")
+            self.assertEqual(task2.status, "queued")
+            self.assertEqual(task3.status, "queued")
+
+            # sess_b's thread is completely isolated and runs without waiting on sess_a
+            task_b = self.manager.submit_followup(t_b, "Other Session Q", "Other Session Q", session_id="sess_b")
+            deadline_b = time.time() + 3.0
+            while task_b.status not in ("succeeded", "partial", "failed") and time.time() < deadline_b:
+                time.sleep(0.05)
+            self.assertEqual(task_b.status, "succeeded")
+            # task2 and task3 still haven't started while task1 is blocked
+            self.assertEqual(task2.status, "queued")
+            self.assertEqual(task3.status, "queued")
+
+            # Verify per-thread pending cap (5 pending max -> 6th raises QueueFullError)
+            self.manager.submit_followup(t_a, "Q4", "Q4", session_id="sess_a")
+            self.manager.submit_followup(t_a, "Q5", "Q5", session_id="sess_a")
+            self.manager.submit_followup(t_a, "Q6", "Q6", session_id="sess_a")
+            with self.assertRaises(QueueFullError):
+                self.manager.submit_followup(t_a, "Q7-overflow", "Q7-overflow", session_id="sess_a")
+
+            # Release First Q -> queued tasks dispatch automatically in FIFO order
+            release_1.set()
+            deadline = time.time() + 5.0
+            while task3.status not in ("succeeded", "partial", "failed") and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(task1.status, "succeeded")
+            self.assertEqual(task2.status, "succeeded")
+            self.assertEqual(task3.status, "succeeded")
+
+        sess_a_prompts = [p for sid, p in executed_order if sid == "sess_a"]
+        self.assertEqual(sess_a_prompts[:3], ["First Q", "Second Q", "Third Q"])
 
     def test_failed_crawl_keeps_previous_memory(self) -> None:
         t_id = uuid.uuid4().hex
@@ -643,26 +689,49 @@ class ThreadApiTests(unittest.TestCase):
         self.assertEqual(data["route"], "followup")
         self.assertEqual(data["thread_id"], t_id)
 
-    def test_post_messages_409_when_busy(self) -> None:
+    def test_post_messages_queues_when_busy_and_isolates_sessions(self) -> None:
         _, created = self._request("POST", "/api/threads", {"title": "Busy API Thread"})
         t_id = created["id"]
+        sid = [c.value.split(".")[0] for c in self._cookies if c.name == "mai_session"][0]
+        self.server.manager.db.update_thread_context(
+            t_id,
+            {"target_url": "https://example.com/", "host": "example.com", "crawl_doc": SAMPLE_CRAWL_DOC, "history": []},
+        )
 
-        # Seed a busy task directly in memory without enqueueing a live worker
+        # Seed an active task directly in memory without enqueueing a live worker
         task = Task(
             id=uuid.uuid4().hex,
             prompt="Crawl https://example.com",
             intent=Intent(task_type="website_crawl", url="https://example.com", max_pages=1),
             status="running",
             thread_id=t_id,
+            session_id=sid,
         )
         with self.server.manager._lock:
             self.server.manager._tasks[task.id] = task
+            self.server.manager._thread_active.add((sid, t_id))
 
         try:
             status, data = self._request("POST", f"/api/threads/{t_id}/messages", {"prompt": "Followup while busy"})
-            self.assertEqual(status, 409)
-            self.assertIn("Wait for the current answer to finish", data["error"])
+            self.assertEqual(status, 202)
+            self.assertEqual(data["status"], "queued")
+            with self.server.manager._lock:
+                pending = list(self.server.manager._thread_pending.get((sid, t_id), ()))
+                self.assertEqual(len(pending), 1)
+                self.assertEqual(pending[0].id, data["id"])
+
+            # Cross-session access to this thread is still rejected with 404
+            req_other = urllib.request.Request(
+                f"{self.base_url}/api/threads/{t_id}/messages",
+                data=json.dumps({"prompt": "Hi"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req_other, timeout=5)
+            self.assertEqual(ctx.exception.code, 404)
         finally:
+            self.server.manager.cancel_thread_tasks(sid, t_id)
             with self.server.manager._lock:
                 self.server.manager._tasks.pop(task.id, None)
 

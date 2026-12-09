@@ -20,7 +20,7 @@ import threading
 import time
 import urllib.parse
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -179,6 +179,8 @@ class TaskManager:
         self._workers: list[threading.Thread] = []
         self._shutdown = False
         self._reserved_count = 0
+        self._thread_active: set[tuple[str | None, str]] = set()
+        self._thread_pending: dict[tuple[str | None, str], deque[Task]] = {}
 
         # Recover interrupted tasks from previous runs
         self.db.recover_interrupted_tasks()
@@ -244,21 +246,23 @@ class TaskManager:
             if self._shutdown:
                 raise QueueFullError("Task manager is shutting down; not accepting new tasks.")
             if thread_id:
-                for t in self._tasks.values():
-                    if t.thread_id == thread_id and t.status in ("queued", "running"):
-                        metrics.inc("thread_busy_rejections_total")
-                        raise ThreadBusyError(f"Thread '{thread_id}' already has a task in progress.")
+                tkey = (session_id, thread_id)
+                if len(self._thread_pending.get(tkey, ())) >= 5:
+                    raise QueueFullError("Too many queued messages in this thread. Please wait a moment.")
             if session_id is not None and intent.task_type != TASK_FOLLOWUP:
-                active_for_session = sum(
-                    1
-                    for t in self._tasks.values()
-                    if t.session_id == session_id
-                    and t.intent.task_type != TASK_FOLLOWUP
-                    and t.status in ("queued", "running")
-                )
-                if active_for_session >= get_max_active_crawls_per_session():
-                    raise SessionCrawlLimitError("You already have an active crawl in progress. Wait for it to finish.")
-            waiting_count = self._reserved_count + self._queue.qsize()
+                same_thread_queued = bool(thread_id and (session_id, thread_id) in self._thread_active)
+                if not same_thread_queued:
+                    active_for_session = sum(
+                        1
+                        for t in self._tasks.values()
+                        if t.session_id == session_id
+                        and t.intent.task_type != TASK_FOLLOWUP
+                        and t.status in ("queued", "running")
+                    )
+                    if active_for_session >= get_max_active_crawls_per_session():
+                        raise SessionCrawlLimitError("You already have an active crawl in progress. Wait for it to finish.")
+            pending_count = sum(len(q) for q in self._thread_pending.values())
+            waiting_count = self._reserved_count + self._queue.qsize() + pending_count
             if waiting_count >= self.queue_capacity:
                 metrics.inc("queue_rejections_total")
                 raise QueueFullError("Task queue is at maximum capacity. Please retry shortly.")
@@ -296,9 +300,11 @@ class TaskManager:
             self._tasks[task.id] = task
             self._evict_locked()
             try:
-                self._queue.put_nowait(task)
+                self._enqueue_task_locked(task)
             except queue.Full:
                 self._tasks.pop(task.id, None)
+                if task.thread_id:
+                    self._thread_active.discard((task.session_id, task.thread_id))
                 metrics.inc("queue_rejections_total")
                 raise QueueFullError("Task queue is at maximum capacity. Please retry shortly.") from None
 
@@ -353,11 +359,11 @@ class TaskManager:
         with self._lock:
             if self._shutdown:
                 raise QueueFullError("Task manager is shutting down; not accepting new tasks.")
-            for t in self._tasks.values():
-                if t.thread_id == thread_id and t.status in ("queued", "running"):
-                    metrics.inc("thread_busy_rejections_total")
-                    raise ThreadBusyError(f"Thread '{thread_id}' already has a task in progress.")
-            waiting_count = self._reserved_count + self._queue.qsize()
+            tkey = (session_id, thread_id)
+            if len(self._thread_pending.get(tkey, ())) >= 5:
+                raise QueueFullError("Too many queued messages in this thread. Please wait a moment.")
+            pending_count = sum(len(q) for q in self._thread_pending.values())
+            waiting_count = self._reserved_count + self._queue.qsize() + pending_count
             if waiting_count >= self.queue_capacity:
                 metrics.inc("queue_rejections_total")
                 raise QueueFullError("Task queue is at maximum capacity. Please retry shortly.")
@@ -387,13 +393,55 @@ class TaskManager:
             self._tasks[task.id] = task
             self._evict_locked()
             try:
-                self._queue.put_nowait(task)
+                self._enqueue_task_locked(task)
             except queue.Full:
                 self._tasks.pop(task.id, None)
+                self._thread_active.discard((task.session_id, thread_id))
                 metrics.inc("queue_rejections_total")
                 raise QueueFullError("Task queue is at maximum capacity. Please retry shortly.") from None
 
         return task
+
+    def _enqueue_task_locked(self, task: Task) -> None:
+        """Enqueue a task, serializing execution per (session_id, thread_id)."""
+        if task.thread_id:
+            tkey = (task.session_id, task.thread_id)
+            if tkey in self._thread_active:
+                task.progress.append("Queued behind active task in this thread")
+                self._thread_pending.setdefault(tkey, deque()).append(task)
+                return
+            self._thread_active.add(tkey)
+        self._queue.put_nowait(task)
+
+    def _dispatch_next_for_thread(self, session_id: str | None, thread_id: str | None) -> None:
+        """Dispatch the next non-cancelled pending task for (session_id, thread_id), if any."""
+        if not thread_id:
+            return
+        tkey = (session_id, thread_id)
+        to_complete_cancelled: list[Task] = []
+        with self._lock:
+            pending = self._thread_pending.get(tkey)
+            dispatched = False
+            while pending:
+                nxt = pending.popleft()
+                if nxt.cancel_event.is_set() or self._shutdown:
+                    to_complete_cancelled.append(nxt)
+                    continue
+                try:
+                    self._queue.put_nowait(nxt)
+                    dispatched = True
+                except queue.Full:
+                    to_complete_cancelled.append(nxt)
+                break
+            if not dispatched:
+                self._thread_active.discard(tkey)
+                if pending is not None and not pending:
+                    self._thread_pending.pop(tkey, None)
+
+        for ct in to_complete_cancelled:
+            if ct.status not in TERMINAL_STATES:
+                res = build_message(CANCELLED, "warning", "Cancelled before execution.")
+                self._finish(ct, res)
 
     def get(self, task_id: str, session_id: str | None = None) -> Task | None:
         """Look up task in memory, falling back to SQLite database."""
@@ -507,6 +555,39 @@ class TaskManager:
                     t.cancel_event.set()
                     t.progress.append("Task cancelled due to session deletion")
                     cancelled += 1
+            for tkey in [k for k in self._thread_pending if k[0] == session_id]:
+                pending = self._thread_pending.pop(tkey, deque())
+                for pt in pending:
+                    if pt.status not in TERMINAL_STATES:
+                        pt.cancel_event.set()
+                        pt.progress.append("Task cancelled due to session deletion")
+                        cancelled += 1
+            for tkey in [k for k in self._thread_active if k[0] == session_id]:
+                self._thread_active.discard(tkey)
+        return cancelled
+
+    def cancel_thread_tasks(self, session_id: str | None, thread_id: str) -> int:
+        """Cancel active and pending tasks for a specific (session_id, thread_id)."""
+        cancelled = 0
+        tkey = (session_id, thread_id)
+        with self._lock:
+            for t in self._tasks.values():
+                if (
+                    t.thread_id == thread_id
+                    and t.session_id == session_id
+                    and t.status not in TERMINAL_STATES
+                ):
+                    t.cancel_event.set()
+                    t.progress.append("Task cancelled due to thread deletion")
+                    self.db.update_task_progress(t.id, None, "Task cancelled due to thread deletion")
+                    cancelled += 1
+            pending = self._thread_pending.pop(tkey, deque())
+            for pt in pending:
+                if pt.status not in TERMINAL_STATES:
+                    pt.cancel_event.set()
+                    pt.progress.append("Task cancelled due to thread deletion")
+                    cancelled += 1
+            self._thread_active.discard(tkey)
         return cancelled
 
     def view(self, task: Task) -> dict[str, Any]:
@@ -783,6 +864,7 @@ class TaskManager:
             except Exception:
                 log.exception("Unexpected error executing task %s", task.id)
             finally:
+                self._dispatch_next_for_thread(task.session_id, task.thread_id)
                 self._queue.task_done()
 
     def _execute(self, task: Task) -> None:

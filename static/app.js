@@ -987,7 +987,8 @@
       return;
     }
 
-    // Decision: crawl or followup
+    // Decision: crawl or followup (re-enable composer immediately so user can queue next message)
+    sendBtn.disabled = false;
     const taskId = postRes.data.id;
     const lead = postRes.data.interpretation;
     const isFollowup = route === "followup" || postRes.data.task_type === "thread_followup";

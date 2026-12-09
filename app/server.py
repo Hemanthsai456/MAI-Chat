@@ -929,15 +929,6 @@ def create_app(manager: TaskManager) -> FastAPI:
                 status_code=400,
             )
 
-        with manager._lock:
-            for t in manager._tasks.values():
-                if t.thread_id == thread_id and t.status in ("queued", "running"):
-                    metrics.inc("thread_busy_rejections_total")
-                    return UTF8JSONResponse(
-                        {"error": "Wait for the current answer to finish."},
-                        status_code=409,
-                    )
-
         try:
             decision = route_thread_message(
                 prompt.strip(),
@@ -1077,20 +1068,7 @@ def create_app(manager: TaskManager) -> FastAPI:
         if thread is None:
             return UTF8JSONResponse({"error": "thread not found"}, status_code=404)
 
-        with manager._lock:
-            for t in manager._tasks.values():
-                if (
-                    t.thread_id == thread_id
-                    and t.session_id == session_id
-                    and t.status not in ("succeeded", "partial", "failed", "cancelled", "timed_out")
-                ):
-                    t.cancel_event.set()
-                    t.progress.append("Task cancelled due to thread deletion")
-                    manager.db.update_task_progress(
-                        t.id,
-                        None,
-                        "Task cancelled due to thread deletion",
-                    )
+        manager.cancel_thread_tasks(session_id, thread_id)
 
         deleted = manager.db.delete_thread(thread_id, session_id=session_id)
         if deleted:
